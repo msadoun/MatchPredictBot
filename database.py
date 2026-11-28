@@ -1537,6 +1537,7 @@ def set_match_result(
     keep_open = bool(
         existing and existing.predictions_override and existing.is_open
     )
+    scored = 0
     with get_db() as conn:
         if home_team is not None and away_team is not None:
             conn.execute(
@@ -1573,12 +1574,54 @@ def set_match_result(
                 "UPDATE predictions SET points = ? WHERE id = ?",
                 (points, prediction["id"]),
             )
+            scored += 1
         row = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
     from knockout_teams import sync_knockout_team_names
 
     sync_knockout_team_names()
     sync_predictors_to_group_members()
-    return _row_to_match(row) if row else None
+    match = _row_to_match(row) if row else None
+    if match is not None:
+        # Attach for admin feedback; not persisted.
+        setattr(match, "_predictions_scored", scored)
+    return match
+
+
+def count_unscored_finished_predictions() -> int:
+    """Predictions still missing points on matches that already have a result."""
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS n
+            FROM predictions p
+            INNER JOIN matches m ON m.id = p.match_id
+            WHERE m.home_score IS NOT NULL
+              AND m.away_score IS NOT NULL
+              AND p.points IS NULL
+            """
+        ).fetchone()
+    return int(row["n"] if row else 0)
+
+
+def count_finished_matches_missing_results(*, now: datetime | None = None) -> int:
+    """Started fixtures that still have no home/away score."""
+    from worldcup2026 import safe_kickoff_datetime
+
+    check = now or datetime.utcnow()
+    missing = 0
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, kickoff_at FROM matches
+            WHERE kickoff_at IS NOT NULL
+              AND (home_score IS NULL OR away_score IS NULL)
+            """
+        ).fetchall()
+    for row in rows:
+        kickoff = safe_kickoff_datetime(row["kickoff_at"])
+        if kickoff is not None and kickoff <= check:
+            missing += 1
+    return missing
 
 
 def refresh_finished_match_scores() -> int:
@@ -1619,7 +1662,16 @@ def sync_live_match_scores(*, full_scan: bool = False) -> dict[str, int]:
     else:
         espn = sync_match_results_from_espn(days_back=14, days_ahead=1)
     restored = restore_missing_override_results()
+    # Always rescore every finished match so admin /setresult and ESPN imports
+    # never leave predictions with NULL points.
     recalculated = recalculate_all_prediction_points()
+    still_unscored = count_unscored_finished_predictions()
+    if still_unscored:
+        logger.warning(
+            "After rescore, %d prediction(s) still have NULL points on finished matches",
+            still_unscored,
+        )
+        recalculated += recalculate_all_prediction_points()
     from knockout_teams import sync_knockout_team_names
 
     knockout_resolved = sync_knockout_team_names()
@@ -1629,6 +1681,8 @@ def sync_live_match_scores(*, full_scan: bool = False) -> dict[str, int]:
         "results_rescored": espn.get("rescored", 0),
         "override_restored": restored,
         "predictions_scored": recalculated,
+        "predictions_unscored": count_unscored_finished_predictions(),
+        "matches_missing_results": count_finished_matches_missing_results(),
         "espn_skipped": espn["skipped"],
         "knockout_teams_resolved": knockout_resolved,
     }

@@ -236,7 +236,11 @@ SETRESULT_USAGE = (
     "مثال: /setresult 1 2 1"
 )
 SCORES_MUST_BE_NUMBERS = "رقم المباراة والأهداف يجب أن تكون أرقاماً."
-RESULT_RECORDED = "تم تسجيل النتيجة وتحديث النقاط.\n\n{match}"
+RESULT_RECORDED = (
+    "تم تسجيل النتيجة وتحديث النقاط.\n"
+    "• توقعات حُسبت لهذه المباراة: {scored}\n\n"
+    "{match}"
+)
 
 SETPREDICTION_USAGE = (
     "الاستخدام: /setprediction <telegram_id> <رقم_المباراة> <النتيجة>\n"
@@ -249,6 +253,8 @@ SYNCSCORES_DONE = (
     "تم تحديث النقاط لجميع المستخدمين.\n"
     "• نتائج جديدة من ESPN (الدوري الإسباني / الإنجليزي / أبطال أوروبا): {results_updated}\n"
     "• توقعات أُعيد حسابها: {predictions_scored}\n"
+    "• توقعات بلا نقاط رغم وجود نتيجة: {predictions_unscored}\n"
+    "• مباريات بدأت بلا نتيجة مسجّلة: {matches_missing_results}\n"
     "• مباريات بدون تطابق ESPN: {espn_skipped}\n\n"
     "النتائج تُستورد تلقائياً كل دقيقة بعد انتهاء المباراة — لا حاجة لـ /setresult."
 )
