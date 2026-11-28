@@ -80,6 +80,18 @@ def _log_score_sync_stats(stats: dict[str, int], *, label: str = "Score sync") -
         logger.info("%s: imported %d new result(s) from ESPN", label, stats["results_updated"])
     if stats["predictions_scored"]:
         logger.info("%s: recalculated %d prediction point(s)", label, stats["predictions_scored"])
+    if stats.get("predictions_unscored"):
+        logger.warning(
+            "%s: %d prediction(s) still unscored on finished matches",
+            label,
+            stats["predictions_unscored"],
+        )
+    if stats.get("matches_missing_results"):
+        logger.info(
+            "%s: %d started match(es) still missing a result",
+            label,
+            stats["matches_missing_results"],
+        )
     if stats["espn_skipped"]:
         logger.info("%s: ESPN skipped %d unmatched result(s)", label, stats["espn_skipped"])
 

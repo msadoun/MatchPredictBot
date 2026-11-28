@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import unicodedata
 import urllib.error
 import urllib.request
@@ -69,6 +70,10 @@ TEAM_ALIASES: dict[str, str] = {
     "Borussia Dortmund BVB": "Borussia Dortmund",
     "Real Madrid CF": "Real Madrid",
     "FC Barcelona": "Barcelona",
+    "Sabah FK": "Sabah",
+    "Sabah FC": "Sabah",
+    "AS Roma": "AS Roma",
+    "Roma": "AS Roma",
 }
 
 
@@ -78,11 +83,13 @@ def _strip_accents(text: str) -> str:
 
 
 def _normalize_espn_team_name(name: str) -> str:
+    """Strip common club prefixes/suffixes so ESPN labels match TEAM_EN_TO_AR."""
     text = _strip_accents(name.strip())
-    for prefix in ("AFC ", "FC ", "CF ", "SC "):
-        if text.startswith(prefix):
+    for prefix in ("AFC ", "FC ", "CF ", "SC ", "FK ", "SK "):
+        if text.upper().startswith(prefix):
             text = text[len(prefix) :]
             break
+    text = re.sub(r"\s+(FK|FC|CF|AFC|SC|SK)$", "", text, flags=re.IGNORECASE)
     return text.strip()
 
 
@@ -248,6 +255,7 @@ def _find_match_id(home_ar: str, away_ar: str, iso_date: str) -> int | None:
             return int(rows[0]["id"])
 
         from knockout_teams import is_placeholder_team, teams_match_knockout_fixture
+        from league_season import LEAGUE_TEAMS
 
         placeholder_rows = conn.execute(
             """
@@ -268,6 +276,27 @@ def _find_match_id(home_ar: str, away_ar: str, iso_date: str) -> int | None:
                 home_ar, away_ar, row["kickoff_at"]
             ):
                 return int(row["id"])
+
+        # Fallback: one side is a tracked club, opponent name still unmatched.
+        # Match the sole unfinished fixture that day involving that club.
+        tracked = set(LEAGUE_TEAMS)
+        espn_sides = {home_ar, away_ar}
+        club_hits = espn_sides & tracked
+        if len(club_hits) == 1:
+            club = next(iter(club_hits))
+            club_rows = conn.execute(
+                """
+                SELECT id, home_team, away_team, kickoff_at
+                FROM matches
+                WHERE kickoff_at LIKE ?
+                  AND (home_team = ? OR away_team = ?)
+                  AND (home_score IS NULL OR away_score IS NULL)
+                ORDER BY id
+                """,
+                (f"{iso_date}%", club, club),
+            ).fetchall()
+            if len(club_rows) == 1:
+                return int(club_rows[0]["id"])
     return None
 
 
@@ -468,15 +497,6 @@ def sync_match_results_from_espn(days_back: int = 60, days_ahead: int = 1) -> di
                 if match.home_score is not None and match.away_score is not None:
                     skipped += 1
                     continue
-            if (
-                match
-                and match.home_score == result["home_score"]
-                and match.away_score == result["away_score"]
-            ):
-                from database import rescore_match_predictions
-
-                rescored += rescore_match_predictions(match_id)
-                continue
             aligned = _align_espn_result_to_fixture(match, result)
             home_team, away_team, home_score, away_score = (
                 _orient_espn_result_for_match(match, aligned)
@@ -488,6 +508,15 @@ def sync_match_results_from_espn(days_back: int = 60, days_ahead: int = 1) -> di
                     aligned["away_score"],
                 )
             )
+            if (
+                match
+                and match.home_score == home_score
+                and match.away_score == away_score
+            ):
+                from database import rescore_match_predictions
+
+                rescored += rescore_match_predictions(match_id)
+                continue
             match = set_match_result(
                 match_id,
                 home_score,

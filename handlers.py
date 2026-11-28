@@ -2380,10 +2380,13 @@ async def set_result_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return
 
+    # Belt-and-suspenders: rescore every finished match after admin entry.
+    db.recalculate_all_prediction_points()
+    scored = int(getattr(match, "_predictions_scored", 0) or 0)
     await reply_to_user(
         update,
         context,
-        msg.RESULT_RECORDED.format(match=format_match(match)),
+        msg.RESULT_RECORDED.format(match=format_match(match), scored=scored),
         bot_username=BOT_USERNAME,
     )
 
@@ -2658,6 +2661,8 @@ async def sync_scores_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         msg.SYNCSCORES_DONE.format(
             results_updated=stats["results_updated"],
             predictions_scored=stats["predictions_scored"],
+            predictions_unscored=stats.get("predictions_unscored", 0),
+            matches_missing_results=stats.get("matches_missing_results", 0),
             espn_skipped=stats["espn_skipped"],
         ),
         bot_username=BOT_USERNAME,

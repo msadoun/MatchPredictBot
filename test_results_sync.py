@@ -104,7 +104,7 @@ def test_espn_result_import_scores_predictions():
         "مانشستر يونايتد",
         "2030-08-22T11:30:00 · الجولة 1 · الدوري الإنجليزي",
     )
-    db.save_prediction(user.id, match.id, 2, 0)
+    db.save_prediction(user.id, match.id, 2, 0, allow_closed=True)
 
     fake_result = {
         "date": "2030-08-22",
