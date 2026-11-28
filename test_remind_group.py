@@ -33,19 +33,23 @@ def test_build_predict_reminder_lists_open_matches():
     with patch.object(db, "list_next_open_match_per_league_club", return_value=[match]), patch.object(
         db, "match_accepts_predictions", return_value=True
     ):
-        text = handlers.build_predict_reminder_text("الفرصة الآن")
-    assert "تذكير بالتوقع" in text
-    assert "الفرصة الآن" in text
+        text = handlers.build_predict_reminder_text()
+        with_note = handlers.build_predict_reminder_text("الفرصة الآن")
+    assert "⏰ توقع:" in text
     assert "صباح" in text
     assert "برشلونة" in text
-    assert f"#{match.id}" in text
+    assert soon in text
+    assert f"#{match.id}" not in text
+    assert "يا جماعة" not in text
+    assert "الفرصة الآن" in with_note
+    assert "صباح" in with_note
 
 
 def test_build_predict_reminder_when_no_open_matches():
     _, handlers = _fresh()
     with patch.object(handlers.db, "list_next_open_match_per_league_club", return_value=[]):
         text = handlers.build_predict_reminder_text()
-    assert "لا توجد مباريات مفتوحة" in text
+    assert text == "لا توجد مباريات مفتوحة للتوقع حالياً."
 
 
 def test_resolve_remind_group_uses_env(monkeypatch):

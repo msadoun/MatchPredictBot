@@ -2521,20 +2521,31 @@ def _resolve_remind_group_chat_id() -> int | None:
     return db.primary_group_chat_id()
 
 
+def _format_remind_match_line(match: db.Match) -> str:
+    """Compact line: teams + kickoff only."""
+    from knockout_teams import resolve_match_display_teams
+
+    home, away = resolve_match_display_teams(match)
+    kickoff = (match.kickoff_at or "").strip() or "—"
+    return f"{home} {msg.VS} {away}\n{kickoff}"
+
+
 def build_predict_reminder_text(extra: str = "") -> str:
-    """Arabic group reminder listing currently open fixtures."""
+    """Short group reminder: open matches and kickoff times only."""
     note = (extra or "").strip()
-    text = msg.REMINDGROUP_DEFAULT
-    if note:
-        text += f"\n\n{note}"
     matches = db.list_next_open_match_per_league_club()
     open_matches = [m for m in matches if db.match_accepts_predictions(m)]
-    if open_matches:
-        lines = _format_match_lines(open_matches)
-        text += msg.REMINDGROUP_MATCHES_HEADER + "\n" + "\n\n".join(lines)
-    else:
-        text += msg.REMINDGROUP_NO_MATCHES
-    return text
+    if not open_matches:
+        text = msg.REMINDGROUP_NO_MATCHES
+        if note:
+            text = f"{note}\n\n{text}"
+        return text
+
+    lines = [_format_remind_match_line(m) for m in open_matches]
+    body = "\n\n".join(lines)
+    if note:
+        return f"{note}\n\n{body}"
+    return f"{msg.REMINDGROUP_HEADER}\n\n{body}"
 
 
 def _remind_group_keyboard() -> InlineKeyboardMarkup:
