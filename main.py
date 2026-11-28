@@ -60,6 +60,7 @@ from handlers import (
     match_photo_command,
     broadcast_command,
     senduser_command,
+    remind_group_command,
     sync_scores_command,
     stale_keyboard_handler,
     start_command,
@@ -150,6 +151,7 @@ async def post_init(application: Application) -> None:
         BotCommand("setgrouppoints", "نقاط المجموعة"),
         BotCommand("userpoints", "نقاط مستخدم"),
         BotCommand("setprediction", "تعيين توقع"),
+        BotCommand("remindgroup", "تذكير المجموعة بالتوقع"),
         BotCommand("broadcast", "رسالة للجميع"),
         BotCommand("senduser", "رسالة لمستخدم"),
         BotCommand("openmatch", "فتح مباراة"),
@@ -388,6 +390,7 @@ def main() -> None:
     app.add_handler(CommandHandler("factoryreset", clear_userdata_command))
     app.add_handler(CommandHandler("importexcel", import_excel_command))
     app.add_handler(CommandHandler("syncscores", sync_scores_command))
+    app.add_handler(CommandHandler("remindgroup", remind_group_command))
     app.add_handler(CommandHandler("broadcast", broadcast_command))
     app.add_handler(CommandHandler("senduser", senduser_command))
     app.add_handler(

@@ -577,6 +577,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     _track_group_member(update, participant)
 
     await _clear_reply_keyboard(update, context)
+    # Deep link from group reminder button: t.me/Bot?start=predict
+    start_arg = ""
+    if context.args:
+        start_arg = (context.args[0] or "").strip().lower()
+    if start_arg == "predict":
+        await predict_command(update, context)
+        return
+
     await user_response(
         update,
         context,
@@ -2506,6 +2514,90 @@ async def open_match_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
 
+def _resolve_remind_group_chat_id() -> int | None:
+    """Primary alkora group chat id for reminders."""
+    if ALKORAM3NA_GROUP_CHAT_ID.lstrip("-").isdigit():
+        return int(ALKORAM3NA_GROUP_CHAT_ID)
+    return db.primary_group_chat_id()
+
+
+def build_predict_reminder_text(extra: str = "") -> str:
+    """Arabic group reminder listing currently open fixtures."""
+    note = (extra or "").strip()
+    text = msg.REMINDGROUP_DEFAULT
+    if note:
+        text += f"\n\n{note}"
+    matches = db.list_next_open_match_per_league_club()
+    open_matches = [m for m in matches if db.match_accepts_predictions(m)]
+    if open_matches:
+        lines = _format_match_lines(open_matches)
+        text += msg.REMINDGROUP_MATCHES_HEADER + "\n" + "\n\n".join(lines)
+    else:
+        text += msg.REMINDGROUP_NO_MATCHES
+    return text
+
+
+def _remind_group_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    msg.BTN_OPEN_PREDICT,
+                    url=f"https://t.me/{BOT_USERNAME}?start=predict",
+                )
+            ]
+        ]
+    )
+
+
+async def remind_group_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Admin: post a predict reminder into the configured Telegram group."""
+    user = update.effective_user
+    if not user or not is_admin(user.id):
+        await reply_to_user(
+            update, context, msg.ADMIN_ONLY, bot_username=BOT_USERNAME
+        )
+        return
+
+    if context.args and context.args[0].lower() in {"help", "usage", "?"}:
+        await reply_to_user(
+            update, context, msg.REMINDGROUP_USAGE, bot_username=BOT_USERNAME
+        )
+        return
+
+    chat_id = _resolve_remind_group_chat_id()
+    if chat_id is None:
+        await reply_to_user(
+            update, context, msg.REMINDGROUP_NO_GROUP, bot_username=BOT_USERNAME
+        )
+        return
+
+    extra = " ".join(context.args).strip() if context.args else ""
+    text = build_predict_reminder_text(extra)
+    try:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=_remind_group_keyboard(),
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        logger.exception("remindgroup failed for chat %s", chat_id)
+        await reply_to_user(
+            update,
+            context,
+            msg.REMINDGROUP_FAILED.format(error=str(exc)),
+            bot_username=BOT_USERNAME,
+        )
+        return
+
+    await reply_to_user(
+        update, context, msg.REMINDGROUP_SENT, bot_username=BOT_USERNAME
+    )
+
+
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not is_admin(user.id):
@@ -2683,6 +2775,7 @@ def _admin_predictions_menu_keyboard() -> InlineKeyboardMarkup:
     rows.extend(
         [
             [InlineKeyboardButton(msg.BTN_ADMIN_MATCH_TABLE, callback_data="adminpred:photopick")],
+            [InlineKeyboardButton(msg.BTN_REMIND_GROUP, callback_data="adminpred:remindgroup")],
             [InlineKeyboardButton(msg.ADMIN_PREDICTIONS_SAVED, callback_data="adminpred:saved")],
             [InlineKeyboardButton(msg.BTN_ADMIN_COMMANDS, callback_data="adminpred:commands")],
             [InlineKeyboardButton(msg.BTN_BACK_MENU, callback_data="menu:main")],
@@ -3283,6 +3376,38 @@ async def admin_predictions_callback(
             context,
             msg.ADMIN_COMMANDS_TEXT,
             reply_markup=_admin_commands_keyboard(),
+            bot_username=BOT_USERNAME,
+        )
+        return
+
+    if action == "remindgroup":
+        chat_id = _resolve_remind_group_chat_id()
+        if chat_id is None:
+            await edit_or_send_user(
+                update,
+                context,
+                msg.REMINDGROUP_NO_GROUP,
+                reply_markup=_admin_predictions_menu_keyboard(),
+                bot_username=BOT_USERNAME,
+            )
+            return
+        text = build_predict_reminder_text()
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=_remind_group_keyboard(),
+                disable_web_page_preview=True,
+            )
+            confirm = msg.REMINDGROUP_SENT
+        except Exception as exc:
+            logger.exception("remindgroup callback failed for chat %s", chat_id)
+            confirm = msg.REMINDGROUP_FAILED.format(error=str(exc))
+        await edit_or_send_user(
+            update,
+            context,
+            confirm,
+            reply_markup=_admin_predictions_menu_keyboard(),
             bot_username=BOT_USERNAME,
         )
         return
