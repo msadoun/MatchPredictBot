@@ -1029,6 +1029,12 @@ def match_is_next_for_tracked_club(
     return False
 
 
+def match_is_champions_league(match: Match) -> bool:
+    from league_season import CHAMPIONS_LEAGUE_LABEL
+
+    return CHAMPIONS_LEAGUE_LABEL in (match.kickoff_at or "")
+
+
 def match_accepts_predictions(match: Match, *, now: datetime | None = None) -> bool:
     # Admin /openmatch or /closematch locks is_open; respect that choice.
     if match.predictions_override:
@@ -1037,9 +1043,12 @@ def match_accepts_predictions(match: Match, *, now: datetime | None = None) -> b
         return False
     if match_has_started(match, now=now):
         return False
-    # 72h window, OR each tracked club's next fixture (gap-fill so a club
-    # never disappears when the calendar has a hole between matchweeks).
+    # 72h window, OR each tracked club's next *domestic* fixture (gap-fill so a
+    # club never disappears between matchweeks). Champions League waits for the
+    # 72h window — never gap-fill UCL early.
     if not match_in_prediction_window(match, now=now):
+        if match_is_champions_league(match):
+            return False
         if not match_is_next_for_tracked_club(match, now=now):
             return False
     # `is_open` is synced to wall-clock kickoff. When `now` is injected (tests /
@@ -1123,9 +1132,10 @@ def list_next_open_match_per_league_club(
     """League/UCL matches open for prediction.
 
     Includes:
-    - every calendar fixture inside the 72h window, and
-    - each tracked club's next upcoming fixture (gap-fill), so a club never
-      vanishes when domestic fixtures were not seeded far enough ahead.
+    - every calendar fixture inside the 72h window (league + UCL), and
+    - each tracked club's next upcoming *domestic* fixture (gap-fill), so a
+      club never vanishes when domestic fixtures were not seeded far enough
+      ahead. Champions League is never gap-filled outside the 72h window.
 
     Head-to-heads between tracked clubs appear once.
     """
@@ -1144,13 +1154,17 @@ def list_next_open_match_per_league_club(
         and (m.home_team in league_teams or m.away_team in league_teams)
         and match_accepts_predictions(m, now=check)
     ]
-    # Explicit gap-fill: guarantee every club with a future fixture is represented.
+    # Explicit gap-fill: domestic next match only (UCL stays behind 72h).
     seen_ids = {m.id for m in open_matches}
     for club in LEAGUE_TEAMS:
         if any(club in (m.home_team, m.away_team) for m in open_matches):
             continue
         nxt = next_upcoming_league_match_for_club(club, now=check)
-        if nxt is not None and nxt.id not in seen_ids:
+        if (
+            nxt is not None
+            and nxt.id not in seen_ids
+            and match_accepts_predictions(nxt, now=check)
+        ):
             open_matches.append(nxt)
             seen_ids.add(nxt.id)
     open_matches.sort(key=lambda m: (m.kickoff_at or "", m.id))

@@ -33,8 +33,6 @@ def test_seeded_picker_includes_ucl_when_it_is_next():
     matches = db.list_next_open_match_per_league_club(now=now)
     assert matches, "expected open fixtures inside the 72h window"
 
-    from datetime import timedelta
-
     clubs_with_ucl_next = []
     for club in LEAGUE_TEAMS:
         future = sorted(
@@ -55,20 +53,31 @@ def test_seeded_picker_includes_ucl_when_it_is_next():
 
     if clubs_with_ucl_next:
         ucl = [m for m in matches if CHAMPIONS_LEAGUE_LABEL in (m.kickoff_at or "")]
-        assert ucl, "Champions League matches must appear when they are next"
+        assert ucl, "Champions League matches must appear when inside 72h"
         for match in ucl:
+            assert db.match_in_prediction_window(match, now=now)
             assert db.match_accepts_predictions(match, now=now)
     else:
-        # Mid-season window: next kickoffs are domestic; still seed future UCL rows.
+        # Mid-season window: next kickoffs are domestic; UCL stays seeded but
+        # closed until the 72h window (no early gap-fill).
         with db.get_db() as conn:
             row = conn.execute(
                 """
                 SELECT COUNT(*) AS n FROM matches
-                WHERE kickoff_at LIKE ? AND is_open = 1
+                WHERE kickoff_at LIKE ?
                 """,
                 (f"%{CHAMPIONS_LEAGUE_LABEL}%",),
             ).fetchone()
-        assert row["n"] > 0, "future UCL fixtures must remain seeded and open"
+        assert row["n"] > 0, "future UCL fixtures must remain seeded"
+        far_ucl = [
+            m
+            for m in db.list_matches(open_only=False, limit=None)
+            if CHAMPIONS_LEAGUE_LABEL in (m.kickoff_at or "")
+            and not db.match_in_prediction_window(m, now=now)
+        ]
+        assert far_ucl
+        for match in far_ucl:
+            assert not db.match_accepts_predictions(match, now=now)
 
 
 def test_head_to_head_between_tracked_clubs_listed_once():

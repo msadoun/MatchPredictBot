@@ -51,11 +51,14 @@ def test_gap_fill_accepts_next_match_outside_72h():
     db = _fresh()
     db.seed_league_season_matches()
     # Mid-gap date where next fixtures are >72h away for most clubs.
+    # Same-day UCL MD5 is inside 72h; later domestic rows use gap-fill.
     now = datetime(2026, 11, 25, 12, 0, 0)
     matches = db.list_next_open_match_per_league_club(now=now)
     assert _clubs_in_picker(matches) == set(LEAGUE_TEAMS)
     for match in matches:
         assert db.match_accepts_predictions(match, now=now)
+        if "دوري أبطال أوروبا" in (match.kickoff_at or ""):
+            assert db.match_in_prediction_window(match, now=now)
 
 
 def test_calendar_covers_every_club_beyond_horizon():
