@@ -21,7 +21,7 @@ def _fresh():
 
 
 def test_dec1_shows_rm_barca_liga_hides_far_ucl():
-    """Tue 1 Dec evening: Sociedad–Madrid + Barça–Atleti open; UCL MD6 stays hidden."""
+    """Tue 1 Dec evening: Liga + PL midweek open; no UCL this week."""
     db = _fresh()
     db.seed_league_season_matches()
     now = datetime(2026, 12, 1, 21, 0, 0)
@@ -29,11 +29,18 @@ def test_dec1_shows_rm_barca_liga_hides_far_ucl():
     pairs = {(m.home_team, m.away_team) for m in matches}
     assert ("ريال سوسيداد", "ريال مدريد") in pairs
     assert ("برشلونة", "أتلتيكو مدريد") in pairs
+    assert ("تشيلسي", "كريستال بالاس") in pairs
+    assert ("ليفربول", "ساندرلاند") in pairs
+    assert ("مانشستر سيتي", "ليدز يونايتد") in pairs
+    assert ("برنتفورد", "أرسنال") in pairs
+    assert ("نيوكاسل", "مانشستر يونايتد") in pairs
     ucl = [m for m in matches if CHAMPIONS_LEAGUE_LABEL in (m.kickoff_at or "")]
     assert ucl == [], f"UCL must wait for 72h, got: {[(m.home_team, m.away_team) for m in ucl]}"
     assert ("برشلونة", "مانشستر سيتي") not in pairs
     assert ("مانشستر يونايتد", "لايبزيغ") not in pairs
     assert ("أرسنال", "ريال مدريد") not in pairs
+    # Wrong legacy Chelsea–Liverpool slot must not replace tonight's Palace game.
+    assert ("تشيلسي", "ليفربول") not in pairs
 
 
 def test_far_ucl_next_match_does_not_accept_predictions():
@@ -47,7 +54,8 @@ def test_far_ucl_next_match_does_not_accept_predictions():
         and m.away_team == "ريال مدريد"
         and CHAMPIONS_LEAGUE_LABEL in (m.kickoff_at or "")
     )
-    assert db.match_is_next_for_tracked_club(ucl, now=now)
+    # Domestic Brentford is next for Arsenal; UCL stays blocked either way.
+    assert not db.match_is_next_for_tracked_club(ucl, now=now)
     assert not db.match_in_prediction_window(ucl, now=now)
     assert not db.match_accepts_predictions(ucl, now=now)
 

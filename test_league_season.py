@@ -200,6 +200,9 @@ def test_premier_league_gw5_window_opponents():
         ("أرسنال", "هال", "2026-11-07T15:00:00"),
         ("نيوكاسل", "أرسنال", "2026-11-21T17:30:00"),
         ("أرسنال", "مانشستر سيتي", "2026-11-29T16:30:00"),
+        ("برنتفورد", "أرسنال", "2026-12-02T20:15:00"),
+        ("توتنهام", "أرسنال", "2026-12-06T16:30:00"),
+        ("أرسنال", "بورنموث", "2026-12-13T14:00:00"),
     ]
     assert local_pairs("مانشستر يونايتد")[:5] == [
         ("فولهام", "مانشستر يونايتد", "2026-09-20T15:30:00"),
@@ -211,16 +214,24 @@ def test_premier_league_gw5_window_opponents():
     mu = local_pairs("مانشستر يونايتد")
     assert ("مانشستر يونايتد", "أستون فيلا", "2026-11-08T16:30:00") in mu
     assert ("مانشستر يونايتد", "برنتفورد", "2026-11-28T15:00:00") in mu
+    assert ("نيوكاسل", "مانشستر يونايتد", "2026-12-02T20:15:00") in mu
+    assert ("مانشستر يونايتد", "كونتري", "2026-12-05T15:00:00") in mu
     assert ("أرسنال", "مانشستر سيتي", "2026-11-29T16:30:00") in local_pairs(
         "مانشستر سيتي"
     )
+    assert ("مانشستر سيتي", "ليدز يونايتد", "2026-12-02T19:30:00") in local_pairs(
+        "مانشستر سيتي"
+    )
     assert ("إيفرتون", "ليفربول", "2026-11-29T12:00:00") in local_pairs("ليفربول")
+    assert ("ليفربول", "ساندرلاند", "2026-12-02T19:30:00") in local_pairs("ليفربول")
     che = local_pairs("تشيلسي")
-    assert len(che) == 10
+    assert len(che) == 11
     assert che[0] == ("برنتفورد", "تشيلسي", "2026-09-18T19:00:00")
     assert che[5] == ("ساندرلاند", "تشيلسي", "2026-11-08T14:00:00")
     assert che[7] == ("نوتنغهام فورست", "تشيلسي", "2026-11-27T20:00:00")
-    assert che[9] == ("مانشستر سيتي", "تشيلسي", "2026-12-12T15:00:00")
+    assert che[8] == ("تشيلسي", "كريستال بالاس", "2026-12-02T19:30:00")
+    assert che[9] == ("تشيلسي", "ليفربول", "2026-12-05T12:30:00")
+    assert che[10] == ("مانشستر سيتي", "تشيلسي", "2026-12-12T17:30:00")
 
 
 def test_ucl_md2_window_after_mid_september():
@@ -244,14 +255,17 @@ def test_ucl_md2_window_after_mid_september():
 
 
 def test_arsenal_upcoming_window_opponents():
-    """Arsenal PL + UCL window after MD1: Brighton through Real Madrid."""
+    """Arsenal PL + UCL window after MD1: Brighton through mid-December."""
     fixtures = sorted(fixtures_for_club("أرسنال"), key=lambda f: f.kickoff_utc)
-    assert len(fixtures) >= 12  # GW5–12 PL + UCL MD2–6
+    assert len(fixtures) >= 12  # GW5–15 PL + UCL MD2–6
     assert (fixtures[0].home, fixtures[0].away) == ("برايتون", "أرسنال")
     assert fixtures[0].kickoff_utc.startswith("2026-09-19")
     assert not any({f.home, f.away} == {"نابولي", "أرسنال"} for f in fixtures)
-    assert (fixtures[-1].home, fixtures[-1].away) == ("أرسنال", "ريال مدريد")
-    assert fixtures[-1].kickoff_utc.startswith("2026-12-09")
+    assert (fixtures[-1].home, fixtures[-1].away) == ("أرسنال", "بورنموث")
+    assert fixtures[-1].kickoff_utc.startswith("2026-12-13")
+    assert any(
+        f.home == "أرسنال" and f.away == "ريال مدريد" for f in fixtures
+    )
     assert any(f.away == "هال" for f in fixtures)
     slavia = [f for f in fixtures if "سلافيا" in f.home or "سلافيا" in f.away]
     assert len(slavia) == 1
