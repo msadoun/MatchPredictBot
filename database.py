@@ -2108,9 +2108,9 @@ def list_predictions_for_match(match_id: int) -> list[tuple[User, Prediction]]:
     return results
 
 
-# Safety net only: if the bot was briefly down around kickoff, still post when
-# it comes back. This is NOT a delay — posting runs as soon as kickoff <= now.
-KICKOFF_POST_LOOKBACK_MINUTES = 15
+# Catch-up window if the bot was down around kickoff (NOT a delay).
+# Posts still fire on the first sync tick after kickoff <= now.
+KICKOFF_POST_LOOKBACK_MINUTES = 24 * 60
 
 
 def kickoff_predictions_posted(match_id: int) -> bool:

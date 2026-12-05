@@ -119,8 +119,9 @@ def _english_to_arabic(name: str) -> str:
     return canonical_team_name(TEAM_EN_TO_AR.get(canonical, canonical))
 
 
-def _event_is_finished(event: dict) -> bool:
-    status = event.get("status") or {}
+def _status_blob_is_finished(status: dict | None) -> bool:
+    if not status:
+        return False
     type_info = status.get("type") or {}
     if type_info.get("completed"):
         return True
@@ -128,10 +129,25 @@ def _event_is_finished(event: dict) -> bool:
     name = str(type_info.get("name") or type_info.get("description") or "").lower()
     if state in {"post", "final", "status_final"}:
         return True
-    if "final" in name or name in {"ft", "full time", "full-time"}:
+    if "final" in name or "full time" in name or "full-time" in name:
         return True
-    detail = str(status.get("detail") or "").lower()
+    if name in {"ft", "status_full_time"}:
+        return True
+    detail = str(
+        status.get("detail")
+        or type_info.get("detail")
+        or type_info.get("shortDetail")
+        or ""
+    ).lower()
     return detail in {"ft", "full time", "full-time", "final"}
+
+
+def _event_is_finished(event: dict) -> bool:
+    """True when ESPN marks the fixture complete (event or competition status)."""
+    if _status_blob_is_finished(event.get("status")):
+        return True
+    competition = (event.get("competitions") or [{}])[0]
+    return _status_blob_is_finished(competition.get("status"))
 
 
 def _scoreboard_leagues_for_match(kickoff_at: str | None) -> list[str]:

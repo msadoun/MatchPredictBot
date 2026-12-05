@@ -659,6 +659,11 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def matches_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _ensure_participant(update)
+    # Pull finished ESPN scores so closed matches show results promptly.
+    try:
+        db.refresh_finished_match_scores()
+    except Exception:
+        logger.exception("refresh_finished_match_scores failed in matches_command")
 
     from worldcup2026 import current_match_day
 
@@ -2166,6 +2171,11 @@ async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE
                 user.id, user.username, user.full_name or user.username or str(user.id)
             )
         _track_group_member(update, participant)
+
+    try:
+        db.refresh_finished_match_scores()
+    except Exception:
+        logger.exception("refresh_finished_match_scores failed in leaderboard_command")
 
     group_chat_id, need_picker = _resolve_leaderboard_group(
         update, context, participant

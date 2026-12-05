@@ -29,8 +29,8 @@ def test_lists_only_recently_started_matches_with_predictions():
     now = datetime(2026, 12, 5, 18, 0, 0)
     started = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S")
     future = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S")
-    # Outside the short restart lookback — must not post on catch-up.
-    old = (now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S")
+    # Outside the 24h catch-up lookback — must not post on catch-up.
+    old = (now - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%S")
 
     due = db.add_match("تشيلسي", "ليفربول", f"{started} · الجولة 14 · الدوري الإنجليزي")
     no_preds = db.add_match("أرسنال", "بورنموث", f"{started} · الجولة 15 · الدوري الإنجليزي")
