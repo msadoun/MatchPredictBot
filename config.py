@@ -11,7 +11,15 @@ ADMIN_USER_IDS = {
     for uid in os.getenv("ADMIN_USER_IDS", "").split(",")
     if uid.strip().isdigit()
 }
-DATABASE_PATH = Path(os.getenv("DATABASE_PATH", "data/bot.db"))
+def _default_database_path() -> Path:
+    """Prefer the Railway volume mount when present so redeploys keep scores."""
+    railway_data = Path("/app/data")
+    if railway_data.is_dir():
+        return railway_data / "bot.db"
+    return Path("data/bot.db")
+
+
+DATABASE_PATH = Path(os.getenv("DATABASE_PATH") or _default_database_path())
 
 # Optional: survives Railway redeploys when mounted volume is missing
 REMOTE_PREDICTION_BACKUP_URL = os.getenv("REMOTE_PREDICTION_BACKUP_URL", "").strip()

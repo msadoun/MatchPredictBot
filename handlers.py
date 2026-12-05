@@ -659,6 +659,12 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def matches_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _ensure_participant(update)
+    # Import finished ESPN scores so closed fixtures show results promptly.
+    # Does not touch leaderboard scoring beyond writing match results.
+    try:
+        db.refresh_finished_match_scores()
+    except Exception:
+        logger.exception("refresh_finished_match_scores failed in matches_command")
 
     from worldcup2026 import current_match_day
 

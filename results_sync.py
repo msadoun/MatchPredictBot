@@ -50,6 +50,8 @@ TEAM_ALIASES: dict[str, str] = {
     "Atlético Madrid": "Atletico Madrid",
     "Atlético de Madrid": "Atletico Madrid",
     "Atletico de Madrid": "Atletico Madrid",
+    "Celta de Vigo": "Celta",
+    "RC Celta de Vigo": "Celta",
     "Manchester United FC": "Manchester United",
     "Manchester City FC": "Manchester City",
     "Liverpool FC": "Liverpool",
@@ -233,87 +235,118 @@ def _fetch_scoreboard(date_yyyymmdd: str, league: str) -> list[dict]:
     return finished
 
 
-def _find_match_id(home_ar: str, away_ar: str, iso_date: str) -> int | None:
+def _find_match_ids(home_ar: str, away_ar: str, iso_date: str) -> list[int]:
+    """All DB fixtures that correspond to one ESPN finished result.
+
+    Duplicate same-day rows (e.g. after kickoff corrections) must all receive
+    the score — otherwise predictions on the non-primary id stay pending.
+    """
     from teams_ar import canonical_team_name
     from worldcup2026 import match_day_date
 
     home_ar = canonical_team_name(home_ar)
     away_ar = canonical_team_name(away_ar)
+    found: list[int] = []
+    seen: set[int] = set()
+
+    def _add(match_id: int) -> None:
+        if match_id not in seen:
+            seen.add(match_id)
+            found.append(match_id)
 
     with get_db() as conn:
-        for date_prefix in {iso_date}:
-            for home, away in ((home_ar, away_ar), (away_ar, home_ar)):
-                row = conn.execute(
-                    """
-                    SELECT id FROM matches
-                    WHERE home_team = ? AND away_team = ? AND kickoff_at LIKE ?
-                    """,
-                    (home, away, f"{date_prefix}%"),
-                ).fetchone()
-                if row:
-                    return int(row["id"])
-
-        rows = conn.execute(
-            """
-            SELECT id, kickoff_at FROM matches
-            WHERE home_team = ? AND away_team = ?
-            ORDER BY kickoff_at ASC
-            """,
-            (home_ar, away_ar),
-        ).fetchall()
-        for row in rows:
-            kickoff = row["kickoff_at"]
-            if not kickoff:
-                continue
-            if match_day_date(kickoff) == iso_date:
-                return int(row["id"])
-        if rows:
-            return int(rows[0]["id"])
-
-        from knockout_teams import is_placeholder_team, teams_match_knockout_fixture
-        from league_season import LEAGUE_TEAMS
-
-        placeholder_rows = conn.execute(
-            """
-            SELECT id, kickoff_at, home_team, away_team
-            FROM matches
-            WHERE kickoff_at LIKE ?
-              AND (home_score IS NULL OR away_score IS NULL)
-            """,
-            (f"{iso_date}%",),
-        ).fetchall()
-        for row in placeholder_rows:
-            if not (
-                is_placeholder_team(row["home_team"])
-                or is_placeholder_team(row["away_team"])
-            ):
-                continue
-            if teams_match_knockout_fixture(
-                home_ar, away_ar, row["kickoff_at"]
-            ):
-                return int(row["id"])
-
-        # Fallback: one side is a tracked club, opponent name still unmatched.
-        # Match the sole unfinished fixture that day involving that club.
-        tracked = set(LEAGUE_TEAMS)
-        espn_sides = {home_ar, away_ar}
-        club_hits = espn_sides & tracked
-        if len(club_hits) == 1:
-            club = next(iter(club_hits))
-            club_rows = conn.execute(
+        for home, away in ((home_ar, away_ar), (away_ar, home_ar)):
+            rows = conn.execute(
                 """
-                SELECT id, home_team, away_team, kickoff_at
-                FROM matches
-                WHERE kickoff_at LIKE ?
-                  AND (home_team = ? OR away_team = ?)
-                  AND (home_score IS NULL OR away_score IS NULL)
+                SELECT id FROM matches
+                WHERE home_team = ? AND away_team = ? AND kickoff_at LIKE ?
                 ORDER BY id
                 """,
-                (f"{iso_date}%", club, club),
+                (home, away, f"{iso_date}%"),
             ).fetchall()
-            if len(club_rows) == 1:
-                return int(club_rows[0]["id"])
-    return None
+            for row in rows:
+                _add(int(row["id"]))
+
+        if not found:
+            rows = conn.execute(
+                """
+                SELECT id, kickoff_at FROM matches
+                WHERE home_team = ? AND away_team = ?
+                ORDER BY id
+                """,
+                (home_ar, away_ar),
+            ).fetchall()
+            for row in rows:
+                kickoff = row["kickoff_at"]
+                if not kickoff:
+                    continue
+                if match_day_date(kickoff) == iso_date:
+                    _add(int(row["id"]))
+            if not found and rows:
+                _add(int(rows[0]["id"]))
+
+        if not found:
+            from knockout_teams import is_placeholder_team, teams_match_knockout_fixture
+            from league_season import LEAGUE_TEAMS
+
+            placeholder_rows = conn.execute(
+                """
+                SELECT id, kickoff_at, home_team, away_team
+                FROM matches
+                WHERE kickoff_at LIKE ?
+                  AND (home_score IS NULL OR away_score IS NULL)
+                """,
+                (f"{iso_date}%",),
+            ).fetchall()
+            for row in placeholder_rows:
+                if not (
+                    is_placeholder_team(row["home_team"])
+                    or is_placeholder_team(row["away_team"])
+                ):
+                    continue
+                if teams_match_knockout_fixture(
+                    home_ar, away_ar, row["kickoff_at"]
+                ):
+                    _add(int(row["id"]))
+
+            # Fallback: one side is a tracked club, opponent name still unmatched.
+            # Match unfinished fixture(s) that day involving that club.
+            tracked = set(LEAGUE_TEAMS)
+            espn_sides = {home_ar, away_ar}
+            club_hits = espn_sides & tracked
+            if len(club_hits) == 1:
+                club = next(iter(club_hits))
+                club_rows = conn.execute(
+                    """
+                    SELECT id, home_team, away_team, kickoff_at
+                    FROM matches
+                    WHERE kickoff_at LIKE ?
+                      AND (home_team = ? OR away_team = ?)
+                      AND (home_score IS NULL OR away_score IS NULL)
+                    ORDER BY id
+                    """,
+                    (f"{iso_date}%", club, club),
+                ).fetchall()
+                if len(club_rows) == 1:
+                    _add(int(club_rows[0]["id"]))
+    return found
+
+
+def _find_match_id(home_ar: str, away_ar: str, iso_date: str) -> int | None:
+    ids = _find_match_ids(home_ar, away_ar, iso_date)
+    return ids[0] if ids else None
+
+
+def _result_teams_match_fixture(match, result: dict) -> bool:
+    """True when ESPN home/away (either orientation) match this fixture row."""
+    from teams_ar import canonical_team_name
+
+    if not match:
+        return False
+    home_ar = canonical_team_name(result["home_ar"])
+    away_ar = canonical_team_name(result["away_ar"])
+    sides = {canonical_team_name(match.home_team), canonical_team_name(match.away_team)}
+    return sides == {home_ar, away_ar}
 
 
 def _date_keys_around(iso_date: str) -> list[str]:
@@ -397,10 +430,11 @@ def restore_match_result_from_espn(match_id: int) -> bool:
     date_part = match.kickoff_at.split(" · ", 1)[0].strip()[:10]
     for date_key in _date_keys_around(date_part):
         for result in _iter_scoreboard_results(date_key, leagues):
-            found_id = _find_match_id(result["home_ar"], result["away_ar"], result["date"])
-            if found_id != match_id:
-                if found_id is not None:
-                    continue
+            found_ids = _find_match_ids(
+                result["home_ar"], result["away_ar"], result["date"]
+            )
+            applies = match_id in found_ids or _result_teams_match_fixture(match, result)
+            if not applies:
                 if not (
                     is_placeholder_team(match.home_team)
                     or is_placeholder_team(match.away_team)
@@ -416,23 +450,45 @@ def restore_match_result_from_espn(match_id: int) -> bool:
             home_team, away_team, home_score, away_score = _orient_espn_result_for_match(
                 match, aligned
             )
-            updated = set_match_result(
-                match_id,
-                home_score,
-                away_score,
-                home_team=home_team,
-                away_team=away_team,
-            )
-            if updated:
-                logger.info(
-                    "Restored ESPN result for match #%d (%s): %s vs %s %d-%d",
-                    match_id,
-                    result.get("league", "?"),
-                    home_team,
-                    away_team,
-                    home_score,
-                    away_score,
+            # Write the score onto every sibling fixture for this result so
+            # predictions parked on a duplicate match id are scored too.
+            target_ids = found_ids or [match_id]
+            if match_id not in target_ids:
+                target_ids.append(match_id)
+            wrote = False
+            for target_id in target_ids:
+                target = get_match(target_id) if target_id != match_id else match
+                if not target:
+                    continue
+                if (
+                    target.home_score == home_score
+                    and target.away_score == away_score
+                ):
+                    wrote = True
+                    continue
+                aligned_target = _align_espn_result_to_fixture(target, result)
+                t_home, t_away, t_hs, t_as = _orient_espn_result_for_match(
+                    target, aligned_target
                 )
+                updated = set_match_result(
+                    target_id,
+                    t_hs,
+                    t_as,
+                    home_team=t_home,
+                    away_team=t_away,
+                )
+                if updated:
+                    wrote = True
+                    logger.info(
+                        "Restored ESPN result for match #%d (%s): %s vs %s %d-%d",
+                        target_id,
+                        result.get("league", "?"),
+                        t_home,
+                        t_away,
+                        t_hs,
+                        t_as,
+                    )
+            if wrote:
                 return True
     return False
 
@@ -495,8 +551,10 @@ def sync_match_results_from_espn(days_back: int = 60, days_ahead: int = 1) -> di
         date_key = day.strftime("%Y%m%d")
         for result in _iter_scoreboard_results(date_key, leagues):
             scanned += 1
-            match_id = _find_match_id(result["home_ar"], result["away_ar"], result["date"])
-            if not match_id:
+            match_ids = _find_match_ids(
+                result["home_ar"], result["away_ar"], result["date"]
+            )
+            if not match_ids:
                 skipped += 1
                 logger.debug(
                     "ESPN result not matched (%s): %s vs %s on %s (%d-%d)",
@@ -508,49 +566,49 @@ def sync_match_results_from_espn(days_back: int = 60, days_ahead: int = 1) -> di
                     result["away_score"],
                 )
                 continue
-            match = get_match(match_id)
-            if match and match.predictions_override:
-                if match.home_score is not None and match.away_score is not None:
-                    skipped += 1
-                    continue
-            aligned = _align_espn_result_to_fixture(match, result)
-            home_team, away_team, home_score, away_score = (
-                _orient_espn_result_for_match(match, aligned)
-                if match
-                else (
-                    aligned["home_ar"],
-                    aligned["away_ar"],
-                    aligned["home_score"],
-                    aligned["away_score"],
+            for match_id in match_ids:
+                match = get_match(match_id)
+                if match and match.predictions_override:
+                    if match.home_score is not None and match.away_score is not None:
+                        continue
+                aligned = _align_espn_result_to_fixture(match, result)
+                home_team, away_team, home_score, away_score = (
+                    _orient_espn_result_for_match(match, aligned)
+                    if match
+                    else (
+                        aligned["home_ar"],
+                        aligned["away_ar"],
+                        aligned["home_score"],
+                        aligned["away_score"],
+                    )
                 )
-            )
-            if (
-                match
-                and match.home_score == home_score
-                and match.away_score == away_score
-            ):
-                from database import rescore_match_predictions
+                if (
+                    match
+                    and match.home_score == home_score
+                    and match.away_score == away_score
+                ):
+                    from database import rescore_match_predictions
 
-                rescored += rescore_match_predictions(match_id)
-                continue
-            match = set_match_result(
-                match_id,
-                home_score,
-                away_score,
-                home_team=home_team,
-                away_team=away_team,
-            )
-            if match:
-                updated += 1
-                logger.info(
-                    "ESPN imported match #%d (%s): %s vs %s %d-%d",
+                    rescored += rescore_match_predictions(match_id)
+                    continue
+                match = set_match_result(
                     match_id,
-                    result.get("league", "?"),
-                    home_team,
-                    away_team,
                     home_score,
                     away_score,
+                    home_team=home_team,
+                    away_team=away_team,
                 )
+                if match:
+                    updated += 1
+                    logger.info(
+                        "ESPN imported match #%d (%s): %s vs %s %d-%d",
+                        match_id,
+                        result.get("league", "?"),
+                        home_team,
+                        away_team,
+                        home_score,
+                        away_score,
+                    )
 
     if skipped:
         logger.info("ESPN sync skipped %d unmatched finished result(s)", skipped)

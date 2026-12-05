@@ -196,9 +196,14 @@ def _row_to_leaderboard_entry(row: sqlite3.Row, rank: int) -> LeaderboardEntry:
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DATABASE_PATH)
+    conn = sqlite3.connect(DATABASE_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.Error:
+        pass
     return conn
 
 
@@ -1302,14 +1307,19 @@ def seed_league_season_matches() -> dict[str, int]:
             kickoff_at = league_kickoff_label(fixture)
             rows = conn.execute(
                 """
-                SELECT id, kickoff_at FROM matches
+                SELECT id, kickoff_at, home_score, away_score FROM matches
                 WHERE home_team = ? AND away_team = ?
                 ORDER BY id
                 """,
                 (fixture.home, fixture.away),
             ).fetchall()
             if rows:
+                # Prefer a scored row as the canonical fixture when duplicates exist.
                 primary = rows[0]
+                for row in rows:
+                    if row["home_score"] is not None and row["away_score"] is not None:
+                        primary = row
+                        break
                 if primary["kickoff_at"] != kickoff_at:
                     is_open = league_kickoff_datetime(kickoff_at) > now
                     conn.execute(
@@ -1323,24 +1333,67 @@ def seed_league_season_matches() -> dict[str, int]:
                     updated += 1
                 else:
                     skipped += 1
-                # Drop duplicate rows for the same fixture pair.
-                for dup in rows[1:]:
-                    pred_count = conn.execute(
-                        "SELECT COUNT(*) FROM predictions WHERE match_id = ?",
+                # Merge duplicate same-pair rows onto the primary so ESPN results
+                # and predictions share one match id.
+                for dup in rows:
+                    if dup["id"] == primary["id"]:
+                        continue
+                    # Copy a finished score onto the primary when it is missing.
+                    if (
+                        primary["home_score"] is None
+                        and dup["home_score"] is not None
+                        and dup["away_score"] is not None
+                    ):
+                        conn.execute(
+                            """
+                            UPDATE matches
+                            SET home_score = ?, away_score = ?, is_open = 0
+                            WHERE id = ?
+                            """,
+                            (dup["home_score"], dup["away_score"], primary["id"]),
+                        )
+                        primary = conn.execute(
+                            "SELECT id, kickoff_at, home_score, away_score "
+                            "FROM matches WHERE id = ?",
+                            (primary["id"],),
+                        ).fetchone()
+                    # Move predictions from the duplicate onto the primary.
+                    dup_preds = conn.execute(
+                        """
+                        SELECT id, user_id, chat_id FROM predictions
+                        WHERE match_id = ?
+                        """,
                         (dup["id"],),
-                    ).fetchone()[0]
-                    if pred_count:
-                        conn.execute(
-                            "UPDATE matches SET is_open = 0 WHERE id = ?",
-                            (dup["id"],),
-                        )
-                        closed += 1
-                    else:
-                        conn.execute(
-                            "DELETE FROM prediction_drafts WHERE match_id = ?",
-                            (dup["id"],),
-                        )
-                        conn.execute("DELETE FROM matches WHERE id = ?", (dup["id"],))
+                    ).fetchall()
+                    for pred in dup_preds:
+                        exists = conn.execute(
+                            """
+                            SELECT 1 FROM predictions
+                            WHERE user_id = ? AND match_id = ? AND chat_id = ?
+                            LIMIT 1
+                            """,
+                            (pred["user_id"], primary["id"], pred["chat_id"]),
+                        ).fetchone()
+                        if exists:
+                            conn.execute(
+                                "DELETE FROM predictions WHERE id = ?",
+                                (pred["id"],),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE predictions SET match_id = ? WHERE id = ?",
+                                (primary["id"], pred["id"]),
+                            )
+                    conn.execute(
+                        "DELETE FROM prediction_drafts WHERE match_id = ?",
+                        (dup["id"],),
+                    )
+                    conn.execute(
+                        "DELETE FROM kickoff_prediction_posts WHERE match_id = ?",
+                        (dup["id"],),
+                    )
+                    conn.execute("DELETE FROM matches WHERE id = ?", (dup["id"],))
+                    updated += 1
                 continue
 
             is_open = league_kickoff_datetime(kickoff_at) > now
