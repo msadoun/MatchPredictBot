@@ -138,3 +138,32 @@ def test_post_due_kickoff_predictions_sends_ready_matches():
     assert sent == 1
     assert sent_again == 0
     assert bot.send_message.await_count == 1
+
+
+def test_kickoff_post_does_not_change_scores_or_points():
+    """Group announcement must not touch results or leaderboard points."""
+    db, handlers, _ = _fresh()
+    now = datetime.utcnow()
+    started = (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    match = db.add_match("تشيلسي", "ليفربول", f"{started} · الجولة 14 · الدوري الإنجليزي")
+    user = db.upsert_user(3, "e", "إياد")
+    db.save_prediction(user.id, match.id, 2, 0, allow_closed=True)
+
+    before = db.get_match(match.id)
+    before_pred = db.get_user_prediction(user.id, match.id)
+    bot = AsyncMock()
+    with patch.object(handlers, "_resolve_remind_group_chat_id", return_value=-42):
+        result = asyncio.get_event_loop().run_until_complete(
+            handlers.send_kickoff_predictions_to_group(bot, match)
+        )
+
+    assert result == "sent"
+    after = db.get_match(match.id)
+    after_pred = db.get_user_prediction(user.id, match.id)
+    assert after.home_score is None and after.away_score is None
+    assert before.home_score == after.home_score
+    assert before.away_score == after.away_score
+    assert after_pred.points is None
+    assert before_pred.points == after_pred.points
+    assert before_pred.home_score == after_pred.home_score
+    assert before_pred.away_score == after_pred.away_score
