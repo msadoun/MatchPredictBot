@@ -279,6 +279,19 @@ def init_db() -> None:
         _migrate_group_manual_points(conn)
         _migrate_global_manual_points(conn)
         _migrate_prediction_doubled(conn)
+        _migrate_kickoff_prediction_posts(conn)
+
+
+def _migrate_kickoff_prediction_posts(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kickoff_prediction_posts (
+            match_id INTEGER PRIMARY KEY,
+            posted_at TEXT NOT NULL,
+            FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE CASCADE
+        )
+        """
+    )
 
 
 def _migrate_prediction_doubled(conn: sqlite3.Connection) -> None:
@@ -2093,6 +2106,61 @@ def list_predictions_for_match(match_id: int) -> list[tuple[User, Prediction]]:
         )
         results.append((user, prediction))
     return results
+
+
+# How far back after kickoff we still auto-post predictions to the group.
+KICKOFF_POST_LOOKBACK_MINUTES = 120
+
+
+def kickoff_predictions_posted(match_id: int) -> bool:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM kickoff_prediction_posts WHERE match_id = ? LIMIT 1",
+            (match_id,),
+        ).fetchone()
+    return row is not None
+
+
+def mark_kickoff_predictions_posted(match_id: int) -> None:
+    now = datetime.utcnow().isoformat()
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO kickoff_prediction_posts (match_id, posted_at)
+            VALUES (?, ?)
+            ON CONFLICT(match_id) DO NOTHING
+            """,
+            (match_id, now),
+        )
+
+
+def list_matches_ready_for_kickoff_prediction_post(
+    *,
+    now: datetime | None = None,
+    lookback_minutes: int = KICKOFF_POST_LOOKBACK_MINUTES,
+    require_predictions: bool = True,
+) -> list[Match]:
+    """Matches that just kicked off and still need a group predictions post."""
+    from worldcup2026 import safe_kickoff_datetime
+
+    check = now or datetime.utcnow()
+    earliest = check - timedelta(minutes=lookback_minutes)
+    due: list[tuple[datetime, Match]] = []
+    for match in list_matches(open_only=False, limit=None):
+        if kickoff_predictions_posted(match.id):
+            continue
+        kickoff = safe_kickoff_datetime(match.kickoff_at)
+        if kickoff is None:
+            continue
+        if kickoff > check:
+            continue
+        if kickoff < earliest:
+            continue
+        if require_predictions and not list_predictions_for_match(match.id):
+            continue
+        due.append((kickoff, match))
+    due.sort(key=lambda item: (item[0], item[1].id))
+    return [match for _, match in due]
 
 
 def get_user_predictions(user_id: int) -> list[tuple[Prediction, Match]]:

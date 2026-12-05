@@ -2609,6 +2609,128 @@ async def remind_group_command(
     )
 
 
+def build_kickoff_predictions_text(match: db.Match) -> str:
+    text = reports.format_kickoff_predictions_message(match)
+    if len(text) > 3900:
+        return text[:3900] + "\n…"
+    return text
+
+
+async def send_kickoff_predictions_to_group(
+    bot,
+    match: db.Match,
+    *,
+    chat_id: int | None = None,
+    force: bool = False,
+) -> str:
+    """Post locked-in predictions for a kicked-off match to the alkora group.
+
+    Returns one of: "sent", "already", "no_predictions", "no_group".
+    Raises on Telegram send failures.
+    """
+    target = chat_id if chat_id is not None else _resolve_remind_group_chat_id()
+    if target is None:
+        return "no_group"
+    if not force and db.kickoff_predictions_posted(match.id):
+        return "already"
+    if not db.list_predictions_for_match(match.id):
+        return "no_predictions"
+
+    text = build_kickoff_predictions_text(match)
+    await bot.send_message(
+        chat_id=target,
+        text=text,
+        disable_web_page_preview=True,
+    )
+    db.mark_kickoff_predictions_posted(match.id)
+    return "sent"
+
+
+async def post_due_kickoff_predictions(bot) -> int:
+    """Auto-post predictions for matches that just kicked off. Returns sent count."""
+    chat_id = _resolve_remind_group_chat_id()
+    if chat_id is None:
+        return 0
+
+    sent = 0
+    for match in db.list_matches_ready_for_kickoff_prediction_post():
+        try:
+            result = await send_kickoff_predictions_to_group(
+                bot, match, chat_id=chat_id
+            )
+        except Exception:
+            logger.exception(
+                "Kickoff predictions post failed for match #%s", match.id
+            )
+            continue
+        if result == "sent":
+            sent += 1
+            logger.info(
+                "Posted kickoff predictions for match #%s to group %s",
+                match.id,
+                chat_id,
+            )
+    return sent
+
+
+async def postkickoff_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Admin: manually post one match's predictions to the group."""
+    user = update.effective_user
+    if not user or not is_admin(user.id):
+        await reply_to_user(
+            update, context, msg.ADMIN_ONLY, bot_username=BOT_USERNAME
+        )
+        return
+
+    if not context.args or context.args[0].lower() in {"help", "usage", "?"}:
+        await reply_to_user(
+            update, context, msg.POSTKICKOFF_USAGE, bot_username=BOT_USERNAME
+        )
+        return
+
+    try:
+        match_id = int(context.args[0])
+    except ValueError:
+        await reply_to_user(
+            update, context, msg.MATCH_ID_NOT_NUMBER, bot_username=BOT_USERNAME
+        )
+        return
+
+    match = db.get_match(match_id)
+    if not match:
+        await reply_to_user(
+            update,
+            context,
+            msg.MATCH_NOT_FOUND.format(id=match_id),
+            bot_username=BOT_USERNAME,
+        )
+        return
+
+    try:
+        result = await send_kickoff_predictions_to_group(bot=context.bot, match=match, force=True)
+    except Exception as exc:
+        logger.exception("postkickoff failed for match #%s", match_id)
+        await reply_to_user(
+            update,
+            context,
+            msg.POSTKICKOFF_FAILED.format(error=str(exc)),
+            bot_username=BOT_USERNAME,
+        )
+        return
+
+    if result == "no_group":
+        text = msg.REMINDGROUP_NO_GROUP
+    elif result == "no_predictions":
+        text = msg.POSTKICKOFF_NO_PREDICTIONS
+    elif result == "already":
+        text = msg.POSTKICKOFF_ALREADY
+    else:
+        text = msg.POSTKICKOFF_SENT.format(id=match_id)
+    await reply_to_user(update, context, text, bot_username=BOT_USERNAME)
+
+
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not is_admin(user.id):

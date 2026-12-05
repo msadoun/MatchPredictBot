@@ -300,21 +300,32 @@ def build_match_photo_rows(match: Match) -> list[tuple[str, str, str]]:
     ]
 
 
-def format_match_prediction_table(match: Match) -> str:
+def format_match_prediction_table(
+    match: Match,
+    *,
+    kickoff_announcement: bool = False,
+) -> str:
     from knockout_teams import resolve_match_display_teams
 
     home, away = resolve_match_display_teams(match)
     rows = build_match_table_rows(match)
-    lines = [
-        f"📋 توقعات المباراة #{match.id}",
-        f"{home} ضد {away}",
-    ]
+    if kickoff_announcement:
+        lines = [
+            "⚽ بدأت المباراة — توقعات اللاعبين",
+            f"{home} ضد {away}",
+        ]
+    else:
+        lines = [
+            f"📋 توقعات المباراة #{match.id}",
+            f"{home} ضد {away}",
+        ]
     if match.kickoff_at:
         lines.append(f"الموعد: {match.kickoff_at}")
-    if match.home_score is not None and match.away_score is not None:
-        lines.append(f"النتيجة: {match.home_score}-{match.away_score}")
-    else:
-        lines.append("النتيجة: لم تُسجَّل بعد")
+    if not kickoff_announcement:
+        if match.home_score is not None and match.away_score is not None:
+            lines.append(f"النتيجة: {match.home_score}-{match.away_score}")
+        else:
+            lines.append("النتيجة: لم تُسجَّل بعد")
 
     if not rows:
         lines.append("")
@@ -327,7 +338,11 @@ def format_match_prediction_table(match: Match) -> str:
             f"{_LTR}{index}. {user}",
             f"{_LTR}   التوقع: {prediction}",
         ]
-        if match.home_score is not None and match.away_score is not None:
+        if (
+            not kickoff_announcement
+            and match.home_score is not None
+            and match.away_score is not None
+        ):
             block_lines.append(f"{_LTR}   النقاط: {points if points is not None else 0}")
         double_label = _double_points_table_label(is_doubled)
         if double_label:
@@ -338,6 +353,11 @@ def format_match_prediction_table(match: Match) -> str:
     lines.append("\n\n".join(user_blocks))
     lines.extend(["", "━━━━━━━━━━━━━━", "", f"عدد التوقعات: {len(rows)}"])
     return "\n".join(lines)
+
+
+def format_kickoff_predictions_message(match: Match) -> str:
+    """Group announcement listing locked-in predictions at kickoff."""
+    return format_match_prediction_table(match, kickoff_announcement=True)
 
 
 def build_match_photo_workbook(match: Match) -> Workbook:

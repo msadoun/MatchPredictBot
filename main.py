@@ -61,6 +61,8 @@ from handlers import (
     broadcast_command,
     senduser_command,
     remind_group_command,
+    postkickoff_command,
+    post_due_kickoff_predictions,
     sync_scores_command,
     stale_keyboard_handler,
     start_command,
@@ -152,6 +154,7 @@ async def post_init(application: Application) -> None:
         BotCommand("userpoints", "نقاط مستخدم"),
         BotCommand("setprediction", "تعيين توقع"),
         BotCommand("remindgroup", "تذكير المجموعة بالتوقع"),
+        BotCommand("postkickoff", "توقعات المباراة للمجموعة"),
         BotCommand("broadcast", "رسالة للجميع"),
         BotCommand("senduser", "رسالة لمستخدم"),
         BotCommand("openmatch", "فتح مباراة"),
@@ -224,6 +227,12 @@ async def _sync_score_and_backups(application: Application) -> None:
         backfilled = apply_prediction_backfills(PREDICTION_BACKFILLS)
         if backfilled:
             logger.info("Applied %d prediction backfill(s) in sync job", backfilled)
+    try:
+        posted = await post_due_kickoff_predictions(application.bot)
+        if posted:
+            logger.info("Posted kickoff predictions for %d match(es)", posted)
+    except Exception as exc:
+        logger.warning("Kickoff predictions job failed: %s", exc)
     await _run_prediction_backups(application)
 
 
@@ -391,6 +400,7 @@ def main() -> None:
     app.add_handler(CommandHandler("importexcel", import_excel_command))
     app.add_handler(CommandHandler("syncscores", sync_scores_command))
     app.add_handler(CommandHandler("remindgroup", remind_group_command))
+    app.add_handler(CommandHandler("postkickoff", postkickoff_command))
     app.add_handler(CommandHandler("broadcast", broadcast_command))
     app.add_handler(CommandHandler("senduser", senduser_command))
     app.add_handler(
