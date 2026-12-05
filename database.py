@@ -2108,8 +2108,9 @@ def list_predictions_for_match(match_id: int) -> list[tuple[User, Prediction]]:
     return results
 
 
-# How far back after kickoff we still auto-post predictions to the group.
-KICKOFF_POST_LOOKBACK_MINUTES = 120
+# Safety net only: if the bot was briefly down around kickoff, still post when
+# it comes back. This is NOT a delay — posting runs as soon as kickoff <= now.
+KICKOFF_POST_LOOKBACK_MINUTES = 15
 
 
 def kickoff_predictions_posted(match_id: int) -> bool:
@@ -2140,7 +2141,12 @@ def list_matches_ready_for_kickoff_prediction_post(
     lookback_minutes: int = KICKOFF_POST_LOOKBACK_MINUTES,
     require_predictions: bool = True,
 ) -> list[Match]:
-    """Matches that just kicked off and still need a group predictions post."""
+    """Matches whose kickoff has just passed and still need a group post.
+
+    Eligible as soon as ``kickoff <= now`` (checked about every minute). The
+    lookback only covers brief downtime — older kickoffs are ignored so a
+    restart does not dump yesterday's matches into the group.
+    """
     from worldcup2026 import safe_kickoff_datetime
 
     check = now or datetime.utcnow()
