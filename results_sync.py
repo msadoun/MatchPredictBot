@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 ESPN_SCOREBOARD_URL = (
     "https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard?dates={date}"
-)
+)  # kept for tests / callers; fetch uses _ESPN_SCOREBOARD_URLS
 WORLD_CUP_LEAGUE = "fifa.world"
 
 _scoreboard_cache: dict[str, list[dict]] = {}
@@ -152,26 +152,41 @@ def _event_is_finished(event: dict) -> bool:
     return _status_blob_is_finished(competition.get("status"))
 
 
-def _scoreboard_leagues_for_match(kickoff_at: str | None) -> list[str]:
-    """Pick ESPN competition slug(s) for a fixture kickoff label."""
-    if not kickoff_at:
-        return [WORLD_CUP_LEAGUE]
-
+def _scoreboard_leagues_for_match(
+    kickoff_at: str | None,
+    *,
+    home_team: str | None = None,
+    away_team: str | None = None,
+) -> list[str]:
+    """Pick ESPN competition slug(s) for a fixture kickoff label / teams."""
     from league_season import (
         CHAMPIONS_LEAGUE_LABEL,
+        LEAGUE_TEAMS,
         LOCAL_LA_LIGA_LABEL,
         LOCAL_PL_LABEL,
     )
+    from teams_ar import canonical_team_name
 
     leagues: list[str] = []
-    if LOCAL_LA_LIGA_LABEL in kickoff_at:
+    label = kickoff_at or ""
+    if LOCAL_LA_LIGA_LABEL in label:
         leagues.append("esp.1")
-    if LOCAL_PL_LABEL in kickoff_at:
+    if LOCAL_PL_LABEL in label:
         leagues.append("eng.1")
-    if CHAMPIONS_LEAGUE_LABEL in kickoff_at:
+    if CHAMPIONS_LEAGUE_LABEL in label:
         leagues.append("uefa.champions")
     if leagues:
         return leagues
+
+    # Kickoff text missing a competition label (common on older/manual rows):
+    # still poll domestic + UCL boards when either side is a tracked club.
+    tracked = set(LEAGUE_TEAMS)
+    sides = {
+        canonical_team_name(home_team or ""),
+        canonical_team_name(away_team or ""),
+    }
+    if sides & tracked:
+        return ["esp.1", "eng.1", "uefa.champions"]
     return [WORLD_CUP_LEAGUE]
 
 
@@ -180,22 +195,46 @@ def active_scoreboard_leagues() -> list[str]:
     return ["esp.1", "eng.1", "uefa.champions", WORLD_CUP_LEAGUE]
 
 
+_ESPN_SCOREBOARD_URLS = (
+    "https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard?dates={date}",
+    "https://site.web.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard?dates={date}",
+)
+
+
+def _fetch_scoreboard_json(date_yyyymmdd: str, league: str) -> dict | None:
+    """Fetch ESPN scoreboard JSON, trying alternate hosts on failure."""
+    last_exc: Exception | None = None
+    for template in _ESPN_SCOREBOARD_URLS:
+        url = template.format(league=league, date=date_yyyymmdd)
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return json.load(response)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            last_exc = exc
+            continue
+    logger.warning(
+        "ESPN scoreboard fetch failed for %s %s: %s",
+        league,
+        date_yyyymmdd,
+        last_exc,
+    )
+    return None
+
+
 def _fetch_scoreboard(date_yyyymmdd: str, league: str) -> list[dict]:
     cache_key = f"{league}:{date_yyyymmdd}"
     if cache_key in _scoreboard_cache:
         return _scoreboard_cache[cache_key]
 
-    url = ESPN_SCOREBOARD_URL.format(league=league, date=date_yyyymmdd)
-    try:
-        with urllib.request.urlopen(url, timeout=20) as response:
-            payload = json.load(response)
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        logger.warning(
-            "ESPN scoreboard fetch failed for %s %s: %s",
-            league,
-            date_yyyymmdd,
-            exc,
-        )
+    payload = _fetch_scoreboard_json(date_yyyymmdd, league)
+    if payload is None:
         _scoreboard_cache[cache_key] = []
         return []
 
@@ -235,6 +274,15 @@ def _fetch_scoreboard(date_yyyymmdd: str, league: str) -> list[dict]:
     return finished
 
 
+def _kickoff_date_prefixes(iso_date: str) -> list[str]:
+    """ISO date and ±1 day — covers timezone / label drift on kickoff_at."""
+    day = datetime.strptime(iso_date, "%Y-%m-%d").date()
+    return [
+        (day + timedelta(days=offset)).isoformat()
+        for offset in (-1, 0, 1)
+    ]
+
+
 def _find_match_ids(home_ar: str, away_ar: str, iso_date: str) -> list[int]:
     """All DB fixtures that correspond to one ESPN finished result.
 
@@ -242,12 +290,13 @@ def _find_match_ids(home_ar: str, away_ar: str, iso_date: str) -> list[int]:
     the score — otherwise predictions on the non-primary id stay pending.
     """
     from teams_ar import canonical_team_name
-    from worldcup2026 import match_day_date
+    from worldcup2026 import match_day_date, safe_kickoff_datetime
 
     home_ar = canonical_team_name(home_ar)
     away_ar = canonical_team_name(away_ar)
     found: list[int] = []
     seen: set[int] = set()
+    near_dates = set(_kickoff_date_prefixes(iso_date))
 
     def _add(match_id: int) -> None:
         if match_id not in seen:
@@ -256,61 +305,72 @@ def _find_match_ids(home_ar: str, away_ar: str, iso_date: str) -> list[int]:
 
     with get_db() as conn:
         for home, away in ((home_ar, away_ar), (away_ar, home_ar)):
-            rows = conn.execute(
-                """
-                SELECT id FROM matches
-                WHERE home_team = ? AND away_team = ? AND kickoff_at LIKE ?
-                ORDER BY id
-                """,
-                (home, away, f"{iso_date}%"),
-            ).fetchall()
-            for row in rows:
-                _add(int(row["id"]))
+            for date_prefix in near_dates:
+                rows = conn.execute(
+                    """
+                    SELECT id FROM matches
+                    WHERE home_team = ? AND away_team = ? AND kickoff_at LIKE ?
+                    ORDER BY id
+                    """,
+                    (home, away, f"{date_prefix}%"),
+                ).fetchall()
+                for row in rows:
+                    _add(int(row["id"]))
 
-        if not found:
             rows = conn.execute(
                 """
-                SELECT id, kickoff_at FROM matches
+                SELECT id, kickoff_at, home_score, away_score FROM matches
                 WHERE home_team = ? AND away_team = ?
                 ORDER BY id
                 """,
-                (home_ar, away_ar),
+                (home, away),
             ).fetchall()
+            unscored_near: list[int] = []
             for row in rows:
                 kickoff = row["kickoff_at"]
                 if not kickoff:
                     continue
-                if match_day_date(kickoff) == iso_date:
+                try:
+                    day = match_day_date(kickoff)
+                except (ValueError, TypeError):
+                    # kickoff_at may be "2026-12-05 12:30:00" without T / label.
+                    parsed = safe_kickoff_datetime(kickoff.replace(" ", "T", 1))
+                    day = parsed.date().isoformat() if parsed else None
+                if day in near_dates:
                     _add(int(row["id"]))
-            if not found and rows:
-                _add(int(rows[0]["id"]))
+                    if row["home_score"] is None or row["away_score"] is None:
+                        unscored_near.append(int(row["id"]))
+            # Prefer attaching the result to unfinished near-date rows when the
+            # only prior hit was an old finished fixture for the same clubs.
+            for match_id in unscored_near:
+                _add(match_id)
 
         if not found:
             from knockout_teams import is_placeholder_team, teams_match_knockout_fixture
             from league_season import LEAGUE_TEAMS
 
-            placeholder_rows = conn.execute(
-                """
-                SELECT id, kickoff_at, home_team, away_team
-                FROM matches
-                WHERE kickoff_at LIKE ?
-                  AND (home_score IS NULL OR away_score IS NULL)
-                """,
-                (f"{iso_date}%",),
-            ).fetchall()
-            for row in placeholder_rows:
-                if not (
-                    is_placeholder_team(row["home_team"])
-                    or is_placeholder_team(row["away_team"])
-                ):
-                    continue
-                if teams_match_knockout_fixture(
-                    home_ar, away_ar, row["kickoff_at"]
-                ):
-                    _add(int(row["id"]))
+            for date_prefix in near_dates:
+                placeholder_rows = conn.execute(
+                    """
+                    SELECT id, kickoff_at, home_team, away_team
+                    FROM matches
+                    WHERE kickoff_at LIKE ?
+                      AND (home_score IS NULL OR away_score IS NULL)
+                    """,
+                    (f"{date_prefix}%",),
+                ).fetchall()
+                for row in placeholder_rows:
+                    if not (
+                        is_placeholder_team(row["home_team"])
+                        or is_placeholder_team(row["away_team"])
+                    ):
+                        continue
+                    if teams_match_knockout_fixture(
+                        home_ar, away_ar, row["kickoff_at"]
+                    ):
+                        _add(int(row["id"]))
 
             # Fallback: one side is a tracked club, opponent name still unmatched.
-            # Match unfinished fixture(s) that day involving that club.
             tracked = set(LEAGUE_TEAMS)
             espn_sides = {home_ar, away_ar}
             club_hits = espn_sides & tracked
@@ -426,8 +486,22 @@ def restore_match_result_from_espn(match_id: int) -> bool:
     if match.home_score is not None and match.away_score is not None:
         return False
 
-    leagues = _scoreboard_leagues_for_match(match.kickoff_at)
+    leagues = _scoreboard_leagues_for_match(
+        match.kickoff_at,
+        home_team=match.home_team,
+        away_team=match.away_team,
+    )
     date_part = match.kickoff_at.split(" · ", 1)[0].strip()[:10]
+    # Normalize "2026-12-05 12:30:00" → date prefix.
+    if len(date_part) >= 10 and date_part[4] == "-" and date_part[7] == "-":
+        date_part = date_part[:10]
+    else:
+        from worldcup2026 import safe_kickoff_datetime
+
+        parsed = safe_kickoff_datetime(match.kickoff_at.replace(" ", "T", 1))
+        if parsed is None:
+            return False
+        date_part = parsed.date().isoformat()
     for date_key in _date_keys_around(date_part):
         for result in _iter_scoreboard_results(date_key, leagues):
             found_ids = _find_match_ids(

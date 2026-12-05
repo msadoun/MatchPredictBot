@@ -2058,7 +2058,10 @@ async def my_predictions_command(
         return
 
     _track_group_member(update, participant)
-    db.refresh_finished_match_scores()
+    try:
+        db.sync_live_match_scores(full_scan=False)
+    except Exception:
+        logger.exception("sync_live_match_scores failed in my_predictions_command")
     predictions = db.get_user_predictions(participant.id)
     if not predictions:
         await menu_screen_response(update, context, msg.NO_PREDICTIONS)
@@ -2094,7 +2097,10 @@ async def my_predictions_callback(
         return
 
     action = parts[1]
-    db.refresh_finished_match_scores()
+    try:
+        db.sync_live_match_scores(full_scan=False)
+    except Exception:
+        logger.exception("sync_live_match_scores failed in my_predictions_callback")
     predictions = db.get_user_predictions(participant.id)
 
     if action == "menu":

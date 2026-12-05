@@ -1706,18 +1706,8 @@ def count_finished_matches_missing_results(*, now: datetime | None = None) -> in
 
 def refresh_finished_match_scores() -> int:
     """Import ESPN results for started matches and recalculate all prediction points."""
-    from results_sync import (
-        clear_scoreboard_cache,
-        import_results_for_finished_matches,
-        sync_match_results_from_espn,
-    )
-
-    clear_scoreboard_cache()
-    sync_match_open_flags()
-    imported = import_results_for_finished_matches()
-    espn = sync_match_results_from_espn(days_back=7, days_ahead=1)
-    recalculate_all_prediction_points()
-    return imported + espn["updated"]
+    stats = sync_live_match_scores(full_scan=False)
+    return int(stats.get("results_updated", 0) or 0)
 
 
 def score_all_finished_matches() -> dict[str, int]:

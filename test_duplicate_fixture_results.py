@@ -197,3 +197,66 @@ def test_celta_de_vigo_maps_to_arabic():
     _, rs = _fresh()
     assert rs._english_to_arabic("Celta de Vigo") == "سيلتا"
     assert rs._english_to_arabic("RC Celta de Vigo") == "سيلتا"
+
+
+def test_restore_works_when_kickoff_has_no_league_label():
+    """Older rows may store only the ISO kickoff — still import PL/La Liga FT."""
+    db, rs = _fresh()
+    match = db.add_match(
+        "تشيلسي",
+        "ليفربول",
+        "2026-12-05T12:30:00",
+    )
+    assert rs._scoreboard_leagues_for_match(
+        match.kickoff_at,
+        home_team=match.home_team,
+        away_team=match.away_team,
+    ) == ["esp.1", "eng.1", "uefa.champions"]
+
+    fake = {
+        "date": "2026-12-05",
+        "home_ar": "تشيلسي",
+        "away_ar": "ليفربول",
+        "home_score": 3,
+        "away_score": 0,
+        "league": "eng.1",
+    }
+    with patch.object(rs, "_iter_scoreboard_results", return_value=[fake]):
+        assert rs.restore_match_result_from_espn(match.id)
+
+    updated = db.get_match(match.id)
+    assert updated.home_score == 3 and updated.away_score == 0
+
+
+def test_find_match_ids_includes_near_date_unscored_rows():
+    db, rs = _fresh()
+    now = datetime.utcnow().isoformat()
+    with db.get_db() as conn:
+        # Finished older same fixture (should not block attaching FT to today's row)
+        conn.execute(
+            "INSERT INTO matches (home_team, away_team, kickoff_at, is_open, "
+            "home_score, away_score, created_at) VALUES (?,?,?,?,?,?,?)",
+            (
+                "تشيلسي",
+                "ليفربول",
+                "2025-12-05T12:30:00 · الجولة 14 · الدوري الإنجليزي",
+                0,
+                1,
+                1,
+                now,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO matches (home_team, away_team, kickoff_at, is_open, created_at) "
+            "VALUES (?,?,?,?,?)",
+            (
+                "تشيلسي",
+                "ليفربول",
+                "2026-12-05T12:30:00 · الجولة 14 · الدوري الإنجليزي",
+                0,
+                now,
+            ),
+        )
+
+    ids = rs._find_match_ids("تشيلسي", "ليفربول", "2026-12-05")
+    assert 2 in ids

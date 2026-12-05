@@ -34,6 +34,9 @@ def kickoff_label(fixture: WorldCupFixture) -> str:
 
 def kickoff_datetime(kickoff_at: str) -> datetime:
     date_part = kickoff_at.split(" · ", 1)[0].strip()
+    # Accept both "2026-12-05T12:30:00" and "2026-12-05 12:30:00".
+    if "T" not in date_part and " " in date_part:
+        date_part = date_part.replace(" ", "T", 1)
     return datetime.fromisoformat(date_part)
 
 
