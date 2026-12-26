@@ -1004,10 +1004,10 @@ def next_upcoming_league_match_for_club(
     now: datetime | None = None,
 ) -> Match | None:
     """Soonest future calendar match for a tracked club (no result yet)."""
-    from league_season import LEAGUE_SEASON_FIXTURES
+    from fixture_sync import all_league_fixtures
     from worldcup2026 import safe_kickoff_datetime
 
-    allowed = {(f.home, f.away) for f in LEAGUE_SEASON_FIXTURES}
+    allowed = {(f.home, f.away) for f in all_league_fixtures()}
     check = now or datetime.utcnow()
     candidates: list[tuple[datetime, Match]] = []
     for match in list_matches(open_only=False, limit=None):
@@ -1058,6 +1058,10 @@ def match_accepts_predictions(match: Match, *, now: datetime | None = None) -> b
     if match.predictions_override:
         return bool(match.is_open)
     if match.home_score is not None and match.away_score is not None:
+        return False
+    from fixture_sync import is_cancelled_fixture
+
+    if is_cancelled_fixture(match):
         return False
     if match_has_started(match, now=now):
         return False
@@ -1157,8 +1161,10 @@ def list_next_open_match_per_league_club(
 
     Head-to-heads between tracked clubs appear once.
     """
-    from league_season import LEAGUE_SEASON_FIXTURES, LEAGUE_TEAMS
+    from fixture_sync import all_league_fixtures
+    from league_season import LEAGUE_TEAMS
 
+    LEAGUE_SEASON_FIXTURES = all_league_fixtures()
     # Insert any missing season fixtures (e.g. UCL after a domestic-only seed).
     seed_league_season_matches()
     sync_match_open_flags()
@@ -1199,11 +1205,15 @@ def list_next_open_match_per_league_club(
 
 
 def backfill_match_kickoff_times() -> int:
-    from league_season import LEAGUE_SEASON_FIXTURES, league_kickoff_label
+    from fixture_sync import all_league_fixtures, closest_fixture
+    from league_season import league_kickoff_label
     from worldcup2026 import WORLD_CUP_2026_FIXTURES, kickoff_label
+
+    LEAGUE_SEASON_FIXTURES = all_league_fixtures()
 
     by_date: dict[tuple[str, str, str], str] = {}
     by_pair: dict[tuple[str, str], str] = {}
+    league_pairs: dict[tuple[str, str], list] = {}
     for fixture in WORLD_CUP_2026_FIXTURES:
         label = kickoff_label(fixture)
         by_date[(fixture.home, fixture.away, fixture.date)] = label
@@ -1212,6 +1222,7 @@ def backfill_match_kickoff_times() -> int:
         label = league_kickoff_label(fixture)
         by_date[(fixture.home, fixture.away, fixture.date)] = label
         by_pair[(fixture.home, fixture.away)] = label
+        league_pairs.setdefault((fixture.home, fixture.away), []).append(fixture)
 
     updated = 0
     with get_db() as conn:
@@ -1225,6 +1236,9 @@ def backfill_match_kickoff_times() -> int:
             new_kickoff = by_date.get(
                 (row["home_team"], row["away_team"], date_only)
             ) or by_pair.get((row["home_team"], row["away_team"]))
+            pair_fixtures = league_pairs.get((row["home_team"], row["away_team"]), [])
+            if len({(f.kickoff_utc, f.group) for f in pair_fixtures}) > 1:
+                new_kickoff = league_kickoff_label(closest_fixture(pair_fixtures, kickoff))
             if new_kickoff and new_kickoff != kickoff:
                 conn.execute(
                     "UPDATE matches SET kickoff_at = ? WHERE id = ?",
@@ -1294,7 +1308,13 @@ def seed_world_cup_matches() -> dict[str, int]:
 
 
 def seed_league_season_matches() -> dict[str, int]:
-    from league_season import LEAGUE_SEASON_FIXTURES, league_kickoff_datetime, league_kickoff_label
+    from fixture_sync import all_league_fixtures, closest_fixture
+    from league_season import league_kickoff_datetime, league_kickoff_label
+
+    LEAGUE_SEASON_FIXTURES = all_league_fixtures()
+    pair_fixtures: dict[tuple[str, str], list] = {}
+    for fixture in LEAGUE_SEASON_FIXTURES:
+        pair_fixtures.setdefault((fixture.home, fixture.away), []).append(fixture)
 
     now = datetime.utcnow()
     added = 0
@@ -1313,6 +1333,16 @@ def seed_league_season_matches() -> dict[str, int]:
                 """,
                 (fixture.home, fixture.away),
             ).fetchall()
+            siblings = pair_fixtures[(fixture.home, fixture.away)]
+            if len({(f.kickoff_utc, f.group) for f in siblings}) > 1:
+                # The same teams can meet again in another competition.
+                rows = [
+                    row for row in rows
+                    if (
+                        closest_fixture(siblings, row["kickoff_at"]).kickoff_utc,
+                        closest_fixture(siblings, row["kickoff_at"]).group,
+                    ) == (fixture.kickoff_utc, fixture.group)
+                ]
             if rows:
                 # Prefer a scored row as the canonical fixture when duplicates exist.
                 primary = rows[0]
@@ -1322,6 +1352,14 @@ def seed_league_season_matches() -> dict[str, int]:
                         break
                 if primary["kickoff_at"] != kickoff_at:
                     is_open = league_kickoff_datetime(kickoff_at) > now
+                    if primary["home_score"] is not None and primary["away_score"] is not None:
+                        is_open = False
+                    override = conn.execute(
+                        "SELECT is_open, predictions_override FROM matches WHERE id = ?",
+                        (primary["id"],),
+                    ).fetchone()
+                    if override and override["predictions_override"]:
+                        is_open = bool(override["is_open"])
                     conn.execute(
                         """
                         UPDATE matches
@@ -1431,10 +1469,11 @@ def reconcile_league_season_matches() -> int:
     Keeps rows that still have predictions (closes them instead of deleting).
     Canonicalizes Arabic aliases so old spellings (e.g. آرسنال–بي إس في) still purge.
     """
-    from league_season import LEAGUE_SEASON_FIXTURES, LEAGUE_TEAMS
+    from fixture_sync import all_league_fixtures
+    from league_season import LEAGUE_TEAMS
     from teams_ar import canonical_team_name
 
-    allowed = {(f.home, f.away) for f in LEAGUE_SEASON_FIXTURES}
+    allowed = {(f.home, f.away) for f in all_league_fixtures()}
     league_teams = set(LEAGUE_TEAMS)
     removed = 0
     closed = 0
@@ -1498,21 +1537,26 @@ def _row_get(row: sqlite3.Row, key: str, default: object = None) -> object:
 
 
 def sync_match_open_flags() -> int:
+    from fixture_sync import cancelled_fixture_keys
     from worldcup2026 import safe_kickoff_datetime
 
     now = datetime.utcnow()
     updated = 0
+    cancelled = cancelled_fixture_keys()
     with get_db() as conn:
         rows = conn.execute(
             """
-            SELECT id, kickoff_at, home_score, away_score, is_open, predictions_override
+            SELECT id, home_team, away_team, kickoff_at, home_score, away_score,
+                   is_open, predictions_override
             FROM matches
             """
         ).fetchall()
         for row in rows:
             if bool(_row_get(row, "predictions_override", 0)):
                 continue
-            if row["home_score"] is not None and row["away_score"] is not None:
+            if (row["home_team"], row["away_team"], row["kickoff_at"]) in cancelled:
+                should_open = False
+            elif row["home_score"] is not None and row["away_score"] is not None:
                 should_open = False
             elif not row["kickoff_at"]:
                 should_open = True

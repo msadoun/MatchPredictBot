@@ -72,6 +72,7 @@ TEAM_ALIASES: dict[str, str] = {
     "Borussia Dortmund BVB": "Borussia Dortmund",
     "Real Madrid CF": "Real Madrid",
     "FC Barcelona": "Barcelona",
+    "LASK Linz": "LASK",
     "Sabah FK": "Sabah",
     "Sabah FC": "Sabah",
     "AS Roma": "AS Roma",

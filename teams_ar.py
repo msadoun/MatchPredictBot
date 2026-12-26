@@ -99,6 +99,7 @@ TEAM_EN_TO_AR: dict[str, str] = {
     "AEK Athens FC": "أيك أثينا",
     "RB Leipzig": "لايبزيغ",
     "LASK": "لاسك",
+    "Lens": "لانس",
     "Sabah FC": "صباح",
     "Sabah FK": "صباح",
     "Sabah": "صباح",

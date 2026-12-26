@@ -1,4 +1,5 @@
 from datetime import datetime
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -659,6 +660,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def matches_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _ensure_participant(update)
+    from fixture_sync import refresh_upcoming_fixtures
+
+    await asyncio.to_thread(refresh_upcoming_fixtures)
     # Import finished ESPN scores so closed fixtures show results promptly.
     # Does not touch leaderboard scoring beyond writing match results.
     try:
@@ -1146,6 +1150,9 @@ async def _show_match_picker(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
+    from fixture_sync import refresh_upcoming_fixtures
+
+    await asyncio.to_thread(refresh_upcoming_fixtures)
     matches, prompt = _predictable_matches()
     participant = None
     user = update.effective_user

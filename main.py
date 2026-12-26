@@ -220,6 +220,9 @@ async def _sync_score_and_backups(application: Application) -> None:
     ticks = int(application.bot_data.get("score_sync_ticks", 0)) + 1
     application.bot_data["score_sync_ticks"] = ticks
     full_scan = ticks % SCORE_SYNC_FULL_SCAN_EVERY == 0
+    from fixture_sync import refresh_upcoming_fixtures
+
+    refresh_upcoming_fixtures()
     _run_score_sync(application, full_scan=full_scan)
     if PREDICTION_BACKFILLS.strip():
         from prediction_backfills import apply_prediction_backfills
@@ -322,6 +325,9 @@ def main() -> None:
             )
     except Exception as exc:
         logger.warning("League season sync skipped: %s", exc)
+    from fixture_sync import refresh_upcoming_fixtures
+
+    refresh_upcoming_fixtures(force=True)
     backfilled = backfill_match_kickoff_times()
     if backfilled:
         logger.info("Backfilled kickoff times on %d matches", backfilled)
