@@ -1,7 +1,14 @@
+import functools
+import gzip
 import json
 import logging
+import os
+import re
 import sqlite3
-from datetime import datetime
+import tempfile
+import threading
+import zlib
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from config import DATABASE_PATH
@@ -9,14 +16,78 @@ from config import DATABASE_PATH
 logger = logging.getLogger(__name__)
 
 BACKUPS_DIR = DATABASE_PATH.parent / "backups"
-MAX_BACKUPS = 100
+MAX_BACKUPS = 2
+
+_lock = threading.RLock()
+_cache_signature = None
+_cache_entries = None
+_NAME_RE = re.compile(r"^predictions_(\d{8}_\d{6})(?:_(\d{6}))?\.json(?:\.gz)?$")
+
+
+def _synchronized(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _lock:
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def compact_json(payload) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".backup-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
+def read_backup_payload(path: Path) -> dict:
+    """Read both compressed backups and legacy uncompressed JSON backups."""
+    raw = path.read_bytes()
+    if raw.startswith(b"\x1f\x8b"):
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise ValueError(f"Invalid compressed backup: {path.name}") from exc
+    return json.loads(raw.decode("utf-8"))
+
+
+def _timestamp(path: Path) -> datetime | None:
+    match = _NAME_RE.match(path.name)
+    if not match:
+        return None
+    try:
+        value = datetime.strptime(match.group(1), "%Y%m%d_%H%M%S")
+        return value.replace(microsecond=int(match.group(2) or 0))
+    except ValueError:
+        return None
 
 
 def _backup_path(stamp: str | None = None) -> Path:
     BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
     if stamp is None:
-        stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    return BACKUPS_DIR / f"predictions_{stamp}.json"
+        stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
+    return BACKUPS_DIR / f"predictions_{stamp}.json.gz"
+
+
+def _new_backup_path() -> Path:
+    now = datetime.utcnow()
+    timestamps = [ts for path in list_backup_paths() if (ts := _timestamp(path)) is not None]
+    if timestamps:
+        latest = max(timestamps)
+        if now <= latest:
+            now = latest + timedelta(microseconds=1)
+    return _backup_path(now.strftime("%Y%m%d_%H%M%S_%f"))
 
 
 def count_predictions() -> int:
@@ -71,18 +142,48 @@ def export_predictions_payload() -> dict:
     }
 
 
+def _prediction_key(item: dict) -> tuple[int, int]:
+    if not isinstance(item, dict):
+        raise ValueError("Invalid prediction record")
+    try:
+        int(item["home_score"])
+        int(item["away_score"])
+        return int(item["telegram_id"]), int(item["match_id"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Invalid prediction record") from exc
+
+
+def _validated_predictions(payload) -> list[dict]:
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid backup payload")
+    items = payload.get("predictions")
+    if items is None:
+        items = []
+    if not isinstance(items, list):
+        raise ValueError("Invalid backup predictions")
+    for item in items:
+        _prediction_key(item)
+    return items
+
+
 def _read_backup_count(path: Path) -> int:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        payload = read_backup_payload(path)
+        return len(_validated_predictions(payload))
+    except (OSError, ValueError):
         return 0
-    return int(payload.get("count") or len(payload.get("predictions") or []))
 
 
 def list_backup_paths() -> list[Path]:
     if not BACKUPS_DIR.is_dir():
         return []
-    return sorted(BACKUPS_DIR.glob("predictions_*.json"), reverse=True)
+    files = list(BACKUPS_DIR.glob("predictions_*.json"))
+    files.extend(BACKUPS_DIR.glob("predictions_*.json.gz"))
+    return sorted(
+        files,
+        key=lambda path: (_timestamp(path) or datetime.min, path.name.endswith(".gz"), path.name),
+        reverse=True,
+    )
 
 
 def latest_backup_path() -> Path | None:
@@ -90,33 +191,160 @@ def latest_backup_path() -> Path | None:
     return files[0] if files else None
 
 
+@_synchronized
+def _load_backups(*, strict: bool = False) -> list[tuple[Path, list[dict] | None]]:
+    """Load backups newest first, reusing parsed data while files are unchanged."""
+    global _cache_signature, _cache_entries
+    paths = list_backup_paths()
+    signature = [str(BACKUPS_DIR)]
+    try:
+        for path in paths:
+            st = path.stat()
+            signature.append((str(path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    except OSError:
+        if strict:
+            raise
+        signature = None
+
+    if signature is not None and signature == _cache_signature and _cache_entries is not None:
+        return _cache_entries
+
+    entries: list[tuple[Path, list[dict] | None]] = []
+    cacheable = signature is not None
+    for path in paths:
+        try:
+            items = _validated_predictions(read_backup_payload(path))
+        except OSError as exc:
+            logger.warning("Could not read prediction backup %s: %s", path.name, exc)
+            if strict:
+                raise
+            cacheable = False
+            items = None
+        except ValueError as exc:
+            logger.warning("Keeping unreadable prediction backup %s: %s", path.name, exc)
+            items = None
+        entries.append((path, items))
+
+    if cacheable:
+        _cache_signature = signature
+        _cache_entries = entries
+    return entries
+
+
+def _best_entry(entries):
+    best = None
+    for path, items in entries:
+        if items is None:
+            continue
+        if best is None or len(items) > len(best[1]):
+            best = (path, items)
+    return best
+
+
+@_synchronized
 def best_backup_path() -> Path | None:
-    best_path: Path | None = None
-    best_count = -1
-    for path in list_backup_paths():
-        count = _read_backup_count(path)
-        if count > best_count:
-            best_count = count
-            best_path = path
-    return best_path
+    best = _best_entry(_load_backups())
+    return best[0] if best else None
+
+
+def _merge_predictions(current: list[dict], entries) -> list[dict]:
+    # Current database values win. For historical conflicts, prefer the backup
+    # that previous versions would have used for recovery.
+    merged = list(current)
+    seen = {_prediction_key(item) for item in current}
+    best = _best_entry(entries)
+    ordered = []
+    if best is not None:
+        ordered.append(best)
+        ordered.extend(entry for entry in entries if entry[0] != best[0])
+    for _, items in ordered:
+        if items is None:
+            continue
+        for item in items:
+            key = _prediction_key(item)
+            if key not in seen:
+                seen.add(key)
+                merged.append(item)
+    return merged
+
+
+def _is_compressed(path: Path) -> bool:
+    return path.name.endswith(".json.gz")
+
+
+@_synchronized
+def _write_consolidated_backup(current: list[dict] | None) -> Path | None:
+    entries = _load_backups(strict=True)
+    valid = [(path, items) for path, items in entries if items is not None]
+    if current is None and not valid:
+        return None
+
+    merged = _merge_predictions(current or [], entries)
+    target = None
+    if valid:
+        newest_path, newest_items = valid[0]
+        if _is_compressed(newest_path) and newest_items == merged:
+            target = newest_path
+
+    created = target is None
+    if created:
+        target = _new_backup_path()
+        payload = {
+            "saved_at": datetime.utcnow().isoformat(),
+            "count": len(merged),
+            "predictions": merged,
+        }
+        atomic_write_bytes(target, gzip.compress(compact_json(payload), compresslevel=6, mtime=0))
+        if _validated_predictions(read_backup_payload(target)) != merged:
+            raise OSError("Compressed prediction backup verification failed")
+        logger.info("Backed up %d predictions to %s", len(merged), target.name)
+
+    keep = {target}
+    # Keep one previous compressed copy as a fallback.
+    for path, _ in valid:
+        if len(keep) >= MAX_BACKUPS:
+            break
+        if path != target and _is_compressed(path):
+            keep.add(path)
+
+    removed = 0
+    freed = 0
+    for path, _ in valid:
+        if path in keep:
+            continue
+        try:
+            size = path.stat().st_size
+            path.unlink()
+            removed += 1
+            freed += size
+        except OSError as exc:
+            logger.warning("Could not remove old prediction backup %s: %s", path.name, exc)
+    if removed:
+        logger.info("Removed %d redundant prediction backups (%d bytes)", removed, freed)
+    return target
 
 
 def backup_predictions(*, force: bool = False) -> Path | None:
     count = count_predictions()
     if count == 0:
         return None
-
-    best_path = best_backup_path()
-    best_count = _read_backup_count(best_path) if best_path else 0
-    if not force and best_count >= count:
-        return best_path
-
+    # force is retained for callers; identical backups are always reused.
     payload = export_predictions_payload()
-    path = _backup_path()
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    _prune_old_backups()
-    logger.info("Backed up %d predictions to %s", count, path.name)
-    return path
+    return _write_consolidated_backup(payload["predictions"])
+
+
+@_synchronized
+def compact_existing_backups() -> Path | None:
+    """Consolidate existing backups, including when the database is empty."""
+    if BACKUPS_DIR.is_dir():
+        for temp in BACKUPS_DIR.glob(".backup-*.tmp"):
+            try:
+                temp.unlink()
+            except OSError as exc:
+                logger.warning("Could not remove temporary backup %s: %s", temp.name, exc)
+    if count_predictions() > 0:
+        return backup_predictions()
+    return _write_consolidated_backup(None)
 
 
 def backup_predictions_if_needed() -> Path | None:
@@ -130,6 +358,17 @@ def backup_before_migrations() -> Path | None:
     return backup_predictions(force=True)
 
 
+def _batch_restore(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        from remote_prediction_backup import batch_remote_backups
+
+        return batch_remote_backups(fn)(*args, **kwargs)
+
+    return wrapper
+
+
+@_batch_restore
 def restore_predictions_from_file(
     path: Path,
     *,
@@ -141,7 +380,7 @@ def restore_predictions_from_file(
     if only_if_empty and count_predictions() > 0:
         return 0, 0
 
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = read_backup_payload(path)
     items = payload.get("predictions") or []
     restored = 0
     skipped = 0
@@ -199,8 +438,3 @@ def merge_missing_predictions_from_backup() -> int:
 def maybe_auto_restore_predictions() -> int:
     """Legacy alias — merge missing rows, never replace the whole database."""
     return merge_missing_predictions_from_backup()
-
-
-def _prune_old_backups() -> None:
-    """Never delete prediction JSON backups automatically."""
-    return

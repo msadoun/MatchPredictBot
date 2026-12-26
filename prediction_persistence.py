@@ -1,4 +1,8 @@
+import filecmp
 import json
+import os
+import tempfile
+import threading
 import logging
 import shutil
 import sqlite3
@@ -16,7 +20,9 @@ FACTORY_RESET_PATH = DATA_DIR / "factory_reset.flag"
 GROUPS_CLEARED_PATH = DATA_DIR / "groups_cleared.flag"
 INTENTIONAL_CLEAR_PATH = FACTORY_RESET_PATH  # legacy alias
 DB_BACKUPS_DIR = DATA_DIR / "db_backups"
-MAX_DB_BACKUPS = 30
+MAX_DB_BACKUPS = 5
+_archive_lock = threading.RLock()
+_archive_cache = None
 
 
 def _ensure_dirs() -> None:
@@ -33,7 +39,11 @@ def mark_factory_reset_pending() -> None:
     )
     GROUPS_CLEARED_PATH.unlink(missing_ok=True)
     HIGHWATER_PATH.unlink(missing_ok=True)
-    ARCHIVE_PATH.unlink(missing_ok=True)
+    with _archive_lock:
+        ARCHIVE_PATH.unlink(missing_ok=True)
+    from backup_delivery import clear_delivery_state
+
+    clear_delivery_state()
 
 
 def clear_factory_reset_pending() -> None:
@@ -90,6 +100,70 @@ def count_predictions() -> int:
         return 0
 
 
+def _archive_signature():
+    if not ARCHIVE_PATH.is_file():
+        return None
+    st = ARCHIVE_PATH.stat()
+    return (str(ARCHIVE_PATH), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _record_content(record: dict) -> dict:
+    return {key: value for key, value in record.items() if key != "saved_at"}
+
+
+def _read_archive():
+    latest: dict[tuple[int, int], dict] = {}
+    invalid: list[str] = []
+    lines = 0
+    with ARCHIVE_PATH.open(encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            lines += 1
+            try:
+                item = json.loads(line)
+                key = (int(item["telegram_id"]), int(item["match_id"]))
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                invalid.append(line)
+                continue
+            latest[key] = item
+    return latest, invalid, lines
+
+
+def _cached_archive():
+    global _archive_cache
+    signature = _archive_signature()
+    if _archive_cache is not None and _archive_cache[0] == signature:
+        return _archive_cache[1]
+    if signature is None:
+        state = {"latest": {}, "invalid": [], "lines": 0}
+    else:
+        latest, invalid, lines = _read_archive()
+        state = {"latest": latest, "invalid": invalid, "lines": lines}
+    _archive_cache = (signature, state)
+    return state
+
+
+def compact_prediction_archive() -> None:
+    """Keep the latest archived prediction for each user and match."""
+    global _archive_cache
+    from prediction_backup import atomic_write_bytes, compact_json
+
+    with _archive_lock:
+        if not ARCHIVE_PATH.is_file():
+            return
+        state = _cached_archive()
+        parts = [compact_json(item) + b"\n" for item in state["latest"].values()]
+        # Preserve unrecognized lines rather than discarding potentially recoverable data.
+        parts.extend(line.encode("utf-8") + b"\n" for line in state["invalid"])
+        data = b"".join(parts)
+        if ARCHIVE_PATH.read_bytes() != data:
+            atomic_write_bytes(ARCHIVE_PATH, data)
+        state["lines"] = len(parts)
+        _archive_cache = (_archive_signature(), state)
+
+
 def append_prediction_archive(
     *,
     telegram_id: int,
@@ -100,7 +174,10 @@ def append_prediction_archive(
     away_score: int,
     points: int | None,
 ) -> None:
-    """Append-only log — never deleted by the bot."""
+    """Record predictions for recovery, retaining the latest value per user and match."""
+    global _archive_cache
+    from prediction_backup import compact_json
+
     _ensure_dirs()
     record = {
         "saved_at": datetime.utcnow().isoformat(),
@@ -112,8 +189,33 @@ def append_prediction_archive(
         "away_score": away_score,
         "points": points,
     }
-    with ARCHIVE_PATH.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    key = (int(telegram_id), int(match_id))
+    with _archive_lock:
+        state = _cached_archive()
+        previous = state["latest"].get(key)
+        if previous is not None and _record_content(previous) == _record_content(record):
+            return
+        try:
+            prefix = b""
+            if ARCHIVE_PATH.is_file() and ARCHIVE_PATH.stat().st_size:
+                with ARCHIVE_PATH.open("rb") as handle:
+                    handle.seek(-1, os.SEEK_END)
+                    if handle.read(1) != b"\n":
+                        prefix = b"\n"
+            with ARCHIVE_PATH.open("ab") as handle:
+                handle.write(prefix + compact_json(record) + b"\n")
+        except Exception:
+            _archive_cache = None
+            raise
+        state["latest"][key] = record
+        state["lines"] += 1
+        _archive_cache = (_archive_signature(), state)
+        retained = len(state["latest"]) + len(state["invalid"])
+        if state["lines"] > retained + max(100, retained):
+            try:
+                compact_prediction_archive()
+            except OSError as exc:
+                logger.warning("Prediction archive compaction failed: %s", exc)
 
 
 def _load_highwater() -> int:
@@ -145,8 +247,25 @@ def update_highwater_mark() -> int:
     return previous
 
 
+def _prune_database_backups() -> None:
+    if not DB_BACKUPS_DIR.is_dir():
+        return
+    files = sorted(DB_BACKUPS_DIR.glob("bot_*.db"), reverse=True)
+    if len(files) <= MAX_DB_BACKUPS:
+        return
+    keep = set(files[:MAX_DB_BACKUPS])
+    best = best_database_backup_path()
+    if best is not None and best not in keep:
+        # Preserve the copy that recovery would use if the database loses data.
+        keep.remove(files[MAX_DB_BACKUPS - 1])
+        keep.add(best)
+    for old in files:
+        if old not in keep:
+            old.unlink(missing_ok=True)
+
+
 def backup_database_file() -> Path | None:
-    """Copy the full SQLite file — preserves everything."""
+    """Copy the full SQLite database, reusing the latest copy if unchanged."""
     if not DATABASE_PATH.is_file():
         return None
     if count_predictions() == 0:
@@ -154,11 +273,33 @@ def backup_database_file() -> Path | None:
     _ensure_dirs()
     stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     dest = DB_BACKUPS_DIR / f"bot_{stamp}.db"
-    shutil.copy2(DATABASE_PATH, dest)
-    files = sorted(DB_BACKUPS_DIR.glob("bot_*.db"), reverse=True)
-    for old in files[MAX_DB_BACKUPS:]:
-        old.unlink(missing_ok=True)
-    logger.info("Full database backup: %s", dest.name)
+    fd, name = tempfile.mkstemp(prefix=".backup-", suffix=".tmp", dir=DB_BACKUPS_DIR)
+    os.close(fd)
+    temp = Path(name)
+    try:
+        source = sqlite3.connect(DATABASE_PATH, timeout=30)
+        try:
+            target = sqlite3.connect(temp)
+            try:
+                source.backup(target)
+            finally:
+                target.close()
+        finally:
+            source.close()
+
+        files = sorted(DB_BACKUPS_DIR.glob("bot_*.db"), reverse=True)
+        if files and filecmp.cmp(temp, files[0], shallow=False):
+            dest = files[0]
+        else:
+            if dest.exists():
+                stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
+                dest = DB_BACKUPS_DIR / f"bot_{stamp}.db"
+            os.replace(temp, dest)
+            logger.info("Full database backup: %s", dest.name)
+    finally:
+        temp.unlink(missing_ok=True)
+
+    _prune_database_backups()
     return dest
 
 
@@ -203,6 +344,12 @@ def _insert_missing_prediction(item: dict) -> bool:
 
 
 def restore_from_archive() -> int:
+    from remote_prediction_backup import batch_remote_backups
+
+    return batch_remote_backups(_restore_from_archive)()
+
+
+def _restore_from_archive() -> int:
     if not ARCHIVE_PATH.is_file():
         return 0
     latest: dict[tuple[int, int], dict] = {}
@@ -358,9 +505,21 @@ def run_startup_persistence() -> dict[str, int | str | None]:
     if db_backup:
         results["db_backup"] = db_backup.name
 
-    json_backup = backup_predictions_if_needed()
+    from prediction_backup import compact_existing_backups
+
+    try:
+        json_backup = compact_existing_backups()
+    except Exception as exc:
+        logger.warning("Prediction backup compaction failed: %s", exc)
+        json_backup = backup_predictions_if_needed()
     if json_backup:
         results["json_backup"] = json_backup.name
+
+    try:
+        compact_prediction_archive()
+        _prune_database_backups()
+    except Exception as exc:
+        logger.warning("Additional backup cleanup failed: %s", exc)
 
     final_count = count_predictions()
     results["count"] = final_count

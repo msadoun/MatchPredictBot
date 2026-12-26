@@ -122,8 +122,6 @@ async def _run_prediction_backups(application: Application) -> None:
         if now - last >= 3600:
             backup_database_file()
             update_highwater_mark()
-            push_remote_backup(force=True)
-            await send_backup_to_admins(application.bot, force=True)
             application.bot_data["last_prediction_backup"] = now
     except Exception as exc:
         logger.warning("Periodic prediction backup failed: %s", exc)
@@ -184,7 +182,7 @@ async def post_init(application: Application) -> None:
     try:
         from telegram_backup import send_backup_to_admins
 
-        await send_backup_to_admins(application.bot, force=True)
+        await send_backup_to_admins(application.bot)
     except Exception as exc:
         logger.warning("Startup Telegram backup failed: %s", exc)
 

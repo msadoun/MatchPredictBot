@@ -498,7 +498,7 @@ RESTORE_PREDICTIONS_DONE = (
 )
 RESTORE_PREDICTIONS_EMPTY = (
     "لا توجد نسخة احتياطية محلية. "
-    "أرسل ملف predictions_*.json مع الأمر أو من رسالة النسخة الاحتياطية في تيليجرام."
+    "أرسل ملف predictions_*.json أو predictions_*.json.gz مع الأمر أو من رسالة النسخة الاحتياطية في تيليجرام."
 )
 RESTORE_PREDICTIONS_FILE_FAILED = "تعذّر قراءة ملف النسخة الاحتياطية."
 RESTORE_PREDICTIONS_USAGE = (

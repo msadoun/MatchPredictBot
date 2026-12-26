@@ -1,6 +1,9 @@
 """Optional off-server backup so predictions survive Railway redeploys without a volume."""
 
+import hashlib
 import json
+from contextvars import ContextVar
+from functools import wraps
 import logging
 import tempfile
 from pathlib import Path
@@ -10,9 +13,28 @@ import httpx
 from config import REMOTE_PREDICTION_BACKUP_TOKEN, REMOTE_PREDICTION_BACKUP_URL
 
 logger = logging.getLogger(__name__)
+_deferred = ContextVar("remote_backup_deferred", default=None)
 
-_last_pushed_count = -1
 
+def batch_remote_backups(fn):
+    """Send one remote backup after a batch restore instead of one per prediction."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if _deferred.get() or not REMOTE_PREDICTION_BACKUP_URL:
+            return fn(*args, **kwargs)
+        state = {"pending": False}
+        token = _deferred.set(state)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _deferred.reset(token)
+            if state["pending"]:
+                try:
+                    push_remote_backup()
+                except Exception as exc:
+                    logger.warning("Remote prediction backup push failed: %s", exc)
+
+    return wrapper
 
 def _headers() -> dict[str, str]:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -23,23 +45,29 @@ def _headers() -> dict[str, str]:
 
 def push_remote_backup(*, force: bool = False) -> bool:
     """POST the latest predictions JSON to REMOTE_PREDICTION_BACKUP_URL."""
-    global _last_pushed_count
     if not REMOTE_PREDICTION_BACKUP_URL:
         return False
+    deferred = _deferred.get()
+    if deferred is not None:
+        deferred["pending"] = True
+        return False
 
-    from prediction_backup import count_predictions, export_predictions_payload
+    import backup_delivery
+    from prediction_backup import compact_json, count_predictions, export_predictions_payload
 
     count = count_predictions()
     if count == 0:
         return False
-    if not force and count == _last_pushed_count:
-        return False
 
     payload = export_predictions_payload()
+    channel = "remote:" + hashlib.sha256(REMOTE_PREDICTION_BACKUP_URL.encode("utf-8")).hexdigest()
+    value = backup_delivery.fingerprint(payload["predictions"])
+    if not force and backup_delivery.was_delivered(channel, value):
+        return False
     try:
         response = httpx.post(
             REMOTE_PREDICTION_BACKUP_URL,
-            json=payload,
+            content=compact_json(payload),
             headers=_headers(),
             timeout=30.0,
         )
@@ -48,7 +76,7 @@ def push_remote_backup(*, force: bool = False) -> bool:
         logger.warning("Remote prediction backup push failed: %s", exc)
         return False
 
-    _last_pushed_count = count
+    backup_delivery.mark_delivered(channel, value)
     logger.info("Pushed %d predictions to remote backup", count)
     return True
 
