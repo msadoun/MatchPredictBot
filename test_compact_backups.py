@@ -9,6 +9,15 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 
+def run_async(coro):
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "bot.db"))
@@ -185,14 +194,14 @@ def test_external_backups_are_sent_only_when_content_changes(env, monkeypatch):
     monkeypatch.setattr(env.telegram, "ADMIN_USER_IDS", {1, 2})
     bot = SimpleNamespace(send_document=AsyncMock())
 
-    assert asyncio.run(env.telegram.send_backup_to_admins(bot))
+    assert run_async(env.telegram.send_backup_to_admins(bot))
     assert bot.send_document.await_count == 2
     document = bot.send_document.await_args.kwargs["document"]
     assert document.name.endswith(".json.gz")
     assert json.loads(gzip.decompress(document.getvalue()))["count"] == 1
 
     importlib.reload(env.delivery)
-    assert not asyncio.run(env.telegram.send_backup_to_admins(bot))
+    assert not run_async(env.telegram.send_backup_to_admins(bot))
     assert bot.send_document.await_count == 2
 
     post = Mock(return_value=Mock())
@@ -206,7 +215,7 @@ def test_external_backups_are_sent_only_when_content_changes(env, monkeypatch):
 
     env.save(0, home=3)
     assert post.call_count == 2
-    assert asyncio.run(env.telegram.send_backup_to_admins(bot))
+    assert run_async(env.telegram.send_backup_to_admins(bot))
     assert bot.send_document.await_count == 4
 
     path = env.pb.backup_predictions()
@@ -231,7 +240,7 @@ def test_failed_telegram_delivery_retries_only_failed_admin(env, monkeypatch):
             raise RuntimeError("temporary failure")
 
     bot = SimpleNamespace(send_document=send_document)
-    assert asyncio.run(env.telegram.send_backup_to_admins(bot))
-    assert asyncio.run(env.telegram.send_backup_to_admins(bot))
+    assert run_async(env.telegram.send_backup_to_admins(bot))
+    assert run_async(env.telegram.send_backup_to_admins(bot))
     assert calls.count(1) == 1
     assert calls.count(2) == 2
